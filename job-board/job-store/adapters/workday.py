@@ -24,6 +24,8 @@ from __future__ import annotations
 import html
 import json
 import re
+import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -31,6 +33,7 @@ from typing import Any
 
 
 TIMEOUT_SEC = 30
+DETAIL_RETRY_DELAY_SEC = 2  # one retry for transient detail-fetch failures
 PAGE_SIZE = 20
 # Safety cap. Workday tenants can have hundreds of openings; a runaway scrape
 # would slow each poll cycle significantly. Each page is one HTTP call; each
@@ -301,9 +304,24 @@ def fetch_description(job: dict[str, Any]) -> str:
     ext = job.get("_external_path")
     if not (host and site and ext):
         return ""
-    try:
-        detail = _http_json(_detail_url(host, site, ext), method="GET")
-    except Exception:
-        return ""
-    info = detail.get("jobPostingInfo") or {}
+    # One retry, then give up with "" (the adapter contract: the poller skips
+    # scoring when the description is too short). The failure used to be
+    # swallowed silently, so every transient detail-fetch error (rate limit,
+    # timeout, 5xx) was reported as "description too short to score" — ~30 per
+    # poller run in Dec 2026 across Intel/Nike/SUSE, while the same postings
+    # fetched fine when tried individually. Log the real cause instead.
+    url = _detail_url(host, site, ext)
+    detail = None
+    for attempt in (1, 2):
+        try:
+            detail = _http_json(url, method="GET")
+            break
+        except Exception as e:  # noqa: BLE001 - adapter contract is "" on failure
+            if attempt == 1:
+                time.sleep(DETAIL_RETRY_DELAY_SEC)
+                continue
+            print(f"    workday detail fetch failed after retry ({type(e).__name__}: "
+                  f"{e}) for {url}", file=sys.stderr)
+            return ""
+    info = (detail or {}).get("jobPostingInfo") or {}
     return _strip_html(info.get("jobDescription") or "")

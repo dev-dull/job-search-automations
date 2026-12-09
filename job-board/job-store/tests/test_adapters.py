@@ -98,3 +98,39 @@ class WorkdayPaginationTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WorkdayFetchDescriptionRetryTest(unittest.TestCase):
+    """A transient detail-fetch failure is retried once; a persistent one still
+    returns "" (the adapter contract) but logs the real cause instead of being
+    reported downstream as "description too short to score"."""
+
+    JOB = {"_host": "intel.wd1.myworkdayjobs.com", "_site": "External",
+           "_external_path": "/job/US-OR-Hillsboro/Engineer_JR1"}
+    BODY = {"jobPostingInfo": {"jobDescription": "<p>" + "x" * 300 + "</p>"}}
+
+    def test_transient_failure_is_retried(self):
+        with mock.patch.object(workday, "_http_json",
+                               side_effect=[OSError("429 Too Many Requests"), self.BODY]) as m, \
+             mock.patch.object(workday.time, "sleep") as sleep:
+            desc = workday.fetch_description(dict(self.JOB))
+        self.assertEqual(m.call_count, 2)
+        sleep.assert_called_once()
+        self.assertGreaterEqual(len(desc), 300)
+
+    def test_persistent_failure_returns_empty_and_logs_cause(self):
+        import io
+        from contextlib import redirect_stderr
+        err = io.StringIO()
+        with mock.patch.object(workday, "_http_json", side_effect=OSError("timed out")), \
+             mock.patch.object(workday.time, "sleep"), redirect_stderr(err):
+            desc = workday.fetch_description(dict(self.JOB))
+        self.assertEqual(desc, "")
+        self.assertIn("timed out", err.getvalue())
+
+    def test_success_needs_no_retry(self):
+        with mock.patch.object(workday, "_http_json", return_value=self.BODY) as m, \
+             mock.patch.object(workday.time, "sleep") as sleep:
+            workday.fetch_description(dict(self.JOB))
+        self.assertEqual(m.call_count, 1)
+        sleep.assert_not_called()

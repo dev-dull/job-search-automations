@@ -281,12 +281,17 @@ def score_job(*, description: str, url: str | None = None,
     # output_config is the structured-outputs parameter; it's not in every
     # version of the SDK as a named kwarg, so route it via extra_body for
     # forward-compat.
-    # 4096: the #72 fields (gate evidence quotes, strong matches, required-miss
-    # lists) pushed long-JD responses past the old 2048 cap, truncating the JSON
-    # mid-string.
+    # 16000: the #72 fields (gate evidence quotes, strong matches, required-miss
+    # lists) pushed long-JD responses past the old 2048 cap, and then past 4096
+    # too: ~6 of every 60 scores per poller run still stopped on max_tokens in
+    # Dec 2026, so the job was paid for, thrown away, and left unscored. The cap
+    # is a ceiling, not a charge: billing is on tokens actually generated, so a
+    # higher cap costs nothing for responses that already fit. claude-haiku-4-5
+    # allows up to 64K output; ~16K keeps a NON-streaming request comfortably
+    # inside the SDK's HTTP timeout.
     response = _client().messages.create(
         model=MODEL,
-        max_tokens=4096,
+        max_tokens=16000,
         temperature=0,
         system=system,
         messages=[
