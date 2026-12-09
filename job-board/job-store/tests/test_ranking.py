@@ -118,6 +118,45 @@ class GateFloorTest(unittest.TestCase):
         self.assertEqual(ranking.compute_rank_score(80, _iso(0), PARKED), 80.0)
 
 
+class SoftGateTest(unittest.TestCase):
+    """role-family and required-qualification failures are recorded but don't
+    floor the rank; every other gate still does. Gate names are free text from
+    the model, so the match is on the concept, not one exact string."""
+
+    def test_soft_gate_names(self):
+        for name in ("role-family", "role_family", "Role Family",
+                     "deal-breaker: role-family", "role-family mismatch",
+                     "role-type", "required-qualification",
+                     "required_qualification"):
+            self.assertTrue(ranking.is_soft_gate(name), name)
+
+    def test_hard_gate_names(self):
+        for name in ("location", "onsite", "level", "timezone", "travel",
+                     "compensation", "deal-breaker: people-management",
+                     "deal-breaker: sales role", "work_authorization", "", None):
+            self.assertFalse(ranking.is_soft_gate(name), name)
+
+    def test_soft_only_failures_are_not_gated(self):
+        analysis = {"gate_failures": [
+            {"gate": "role-family", "evidence": "x"},
+            {"gate": "required-qualification", "evidence": "y"}]}
+        self.assertFalse(ranking.is_gated(analysis))
+
+    def test_any_hard_failure_still_gates(self):
+        analysis = {"gate_failures": [
+            {"gate": "role-family", "evidence": "x"},
+            {"gate": "onsite", "evidence": "y"}]}
+        self.assertTrue(ranking.is_gated(analysis))
+        self.assertEqual([g["gate"] for g in
+                          ranking.hard_gate_failures(analysis["gate_failures"])],
+                         ["onsite"])
+
+    def test_no_failures_or_no_analysis_is_ungated(self):
+        self.assertFalse(ranking.is_gated({"gate_failures": []}))
+        self.assertFalse(ranking.is_gated({}))
+        self.assertFalse(ranking.is_gated(None))
+
+
 class PendingDesirabilityTest(unittest.TestCase):
     """A missing desirability score with preferences configured means the row
     hasn't been evaluated on the axis that drives ranking — discount it rather

@@ -449,8 +449,10 @@ def score_job():
     desirability_score = analysis.get("desirability_score") if analysis else None
     # Gate verdict (#72): a posting that clearly fails a hard deal-breaker is
     # floored in ranking; the failures themselves (gate + quoted evidence)
-    # live in analysis_json for the board to explain the floor.
-    gated = bool(analysis.get("gate_failures")) if analysis else None
+    # live in analysis_json for the board to explain the floor. Soft gates
+    # (role-family, required-qualification) are recorded but don't floor —
+    # see ranking.SOFT_GATE_PATTERN.
+    gated = ranking.is_gated(analysis) if analysis else None
 
     job_id = db.upsert_job(
         url=url,

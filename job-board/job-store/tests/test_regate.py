@@ -1,0 +1,73 @@
+"""regate.py: re-derive `gated` from stored gate failures, no Anthropic calls.
+
+Rows scored under the old rule (any gate failure floors) must flip to ungated
+when every failure is soft, keep the floor when any failure is hard, and the
+run must be idempotent. Uses a throwaway DB: db.DB_PATH is assigned directly
+in setUp (see test_db_status for why the env var is not enough).
+"""
+
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import db  # noqa: E402
+import regate  # noqa: E402
+
+
+def _job(n, gates, gated=1, fit=70):
+    analysis = {"candidate_score": fit,
+                "gate_failures": [{"gate": g, "evidence": "q"} for g in gates]}
+    return db.upsert_job(
+        url=f"https://boards.greenhouse.io/x/jobs/{n}", company="X", title=f"T{n}",
+        description="d" * 200, ats_platform="greenhouse", posted_at=None,
+        discovered_by="test", fit_score=fit, analysis_json=json.dumps(analysis),
+        desirability_score=60, gated=gated)
+
+
+def _run(*args):
+    out = io.StringIO()
+    with redirect_stdout(out):
+        rc = regate.main(list(args))
+    return rc, out.getvalue()
+
+
+class RegateTest(unittest.TestCase):
+    def setUp(self):
+        db.DB_PATH = Path(tempfile.mkdtemp()) / "regate-test.db"
+        db.init_db()
+        self.soft = _job(1, ["role-family", "required-qualification"])
+        self.hard = _job(2, ["role-family", "location"])
+        self.clean = _job(3, [], gated=0)
+
+    def test_soft_only_row_is_ungated_and_reranked(self):
+        _run()
+        row = db.get_job(self.soft)
+        self.assertEqual(row["gated"], 0)
+        # out of the GATED_RANK_FACTOR floor band (70 * 0.05 = 3.5)
+        self.assertGreater(row["rank_score"], 70 * 0.05)
+
+    def test_hard_failure_keeps_the_floor(self):
+        _run()
+        self.assertEqual(db.get_job(self.hard)["gated"], 1)
+
+    def test_dry_run_writes_nothing(self):
+        rc, out = _run("--dry-run")
+        self.assertEqual(rc, 0)
+        self.assertIn("gated->ungated 1", out)
+        self.assertEqual(db.get_job(self.soft)["gated"], 1)
+
+    def test_idempotent(self):
+        _run()
+        _, out = _run()
+        self.assertIn("verdict changes: 0", out)
+
+
+if __name__ == "__main__":
+    unittest.main()
