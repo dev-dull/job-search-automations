@@ -15,10 +15,11 @@ locally with ranking.is_gated(). For each row whose verdict changes it updates
 Idempotent: a row is written only when its verdict differs, so re-running it is
 a no-op. `gated` and `rank_score` are written together in one transaction, so a
 crash leaves either the old row or the new one. The scan streams rows and only
-the changed ones are re-read, so it is safe to run inside the backend's
+the changed ones are re-read, one at a time, so it is safe to run inside the backend's
 memory-limited container. Each write re-checks, under the write lock, that the
 row's analysis is still the one the verdict came from, so a posting the
-backend re-scored mid-run keeps its newer verdict.
+backend re-scored mid-run keeps its newer verdict, and computes the rank from
+the row's inputs as they are at that moment.
 
 Rows scored before the prompt split "role-family" (outside the target titles,
 soft) from "deal-breaker: <family>" (explicitly excluded, hard) used
@@ -80,23 +81,6 @@ def _digest(analysis_json):
     return hashlib.sha256((analysis_json or "").encode()).hexdigest()
 
 
-# SQLite's bound-parameter limit is 999 on older builds; stay well under it.
-_ID_CHUNK = 500
-
-
-def _rows_by_id(ids):
-    """The rank inputs for just these rows (not every scored row)."""
-    rows = []
-    with db.cursor() as conn:
-        for i in range(0, len(ids), _ID_CHUNK):
-            chunk = ids[i:i + _ID_CHUNK]
-            rows += [dict(r) for r in conn.execute(
-                "SELECT id, company, fit_score, desirability_score, posted_at, "
-                "discovered_at, ats_platform FROM jobs WHERE id IN (%s)"
-                % ",".join("?" * len(chunk)), chunk)]
-    return rows
-
-
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -123,46 +107,42 @@ def main(argv=None) -> int:
     if args.dry_run or not changes:
         return 0
 
-    # Compute every new rank first (reads only), then write `gated` and
-    # `rank_score` together in one transaction. Writing them in two steps let
-    # a crash in between leave rows ungated but still floored, and a re-run
-    # would skip them (their verdict no longer changes).
+    # One transaction under BEGIN IMMEDIATE, so nothing can land between the
+    # check and the write: for each row, re-read its analysis and rank inputs,
+    # skip it if the backend re-scored it since the scan (the digest no longer
+    # matches: a forced re-score can store a new hard failure while leaving
+    # `gated` unchanged, so checking `gated` alone would miss it), and write
+    # `gated` together with a rank computed from the inputs as they are now.
+    # Writing the two columns in separate steps let a crash leave rows
+    # un-floored in `gated` but still at the floor rank, and a re-run would
+    # skip them.
     new_gated = {job_id: new for job_id, _, new, _, _ in changes}
     digests = {job_id: d for job_id, _, _, _, d in changes}
     platform_cache = {}  # same per-platform cache as /admin/rerank
-    updates = []
-    for job in _rows_by_id(list(new_gated)):
-        ats = job["ats_platform"]
-        if ats not in platform_cache:
-            platform_cache[ats] = db.get_platform_stats(ats)
-        gated = new_gated[job["id"]]
-        rank = ranking.compute_rank_score(
-            job["fit_score"], job["posted_at"], platform_cache[ats],
-            discovered_at=job.get("discovered_at"),
-            desirability_score=job.get("desirability_score"),
-            gated=bool(gated),
-            company=job.get("company"),
-        )
-        updates.append((gated, rank, job["id"]))
-
-    # If the backend re-scored a row since the scan (a forced re-score can
-    # store a new hard failure, or new fit/desirability), the verdict and rank
-    # computed here are stale: skip it and keep the newer values. Matching on
-    # `gated` alone would not catch that — the re-score may leave it unchanged.
-    # BEGIN IMMEDIATE takes the write lock first, so nothing can land between
-    # the check and the write.
     written = 0
     with db.cursor() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        for gated, rank, job_id in updates:
-            row = conn.execute("SELECT analysis_json FROM jobs WHERE id = ?",
-                               (job_id,)).fetchone()
+        for job_id, gated in new_gated.items():
+            row = conn.execute(
+                "SELECT analysis_json, company, fit_score, desirability_score, "
+                "posted_at, discovered_at, ats_platform FROM jobs WHERE id = ?",
+                (job_id,)).fetchone()
             if row is None or _digest(row["analysis_json"]) != digests[job_id]:
                 continue
+            ats = row["ats_platform"]
+            if ats not in platform_cache:
+                platform_cache[ats] = db.get_platform_stats(ats)
+            rank = ranking.compute_rank_score(
+                row["fit_score"], row["posted_at"], platform_cache[ats],
+                discovered_at=row["discovered_at"],
+                desirability_score=row["desirability_score"],
+                gated=bool(gated),
+                company=row["company"],
+            )
             conn.execute("UPDATE jobs SET gated = ?, rank_score = ? WHERE id = ?",
                          (gated, rank, job_id))
             written += 1
-    skipped = len(updates) - written
+    skipped = len(new_gated) - written
     print(f"updated gated + rank_score on {written} row(s)"
           + (f"; skipped {skipped} changed since the scan" if skipped else ""))
     return 0

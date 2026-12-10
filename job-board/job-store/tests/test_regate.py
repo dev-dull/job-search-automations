@@ -18,6 +18,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import db  # noqa: E402
+import ranking  # noqa: E402
 import regate  # noqa: E402
 
 
@@ -70,10 +71,11 @@ class RegateTest(unittest.TestCase):
 
     def test_row_rescored_mid_run_keeps_its_newer_verdict(self):
         # Simulate the backend storing a new verdict between the scan and the
-        # write: the conditional UPDATE must leave it alone.
-        real = regate._rows_by_id
+        # write: the digest check under the write lock must leave it alone.
+        real = regate._changed_rows
 
-        def rescore_then_read(ids):
+        def scan_then_rescore():
+            rows = list(real())
             # The re-score finds a hard failure: gated stays 1, so a check on
             # `gated` alone would not notice and regate would un-floor it.
             hard = {"candidate_score": 70, "gate_failures": [
@@ -81,15 +83,40 @@ class RegateTest(unittest.TestCase):
             with db.cursor() as conn:
                 conn.execute("UPDATE jobs SET gated = 1, analysis_json = ? "
                              "WHERE id = ?", (json.dumps(hard), self.soft))
-            return real(ids)
+            return iter(rows)
 
-        regate._rows_by_id = rescore_then_read
+        regate._changed_rows = scan_then_rescore
         try:
             _, out = _run()
         finally:
-            regate._rows_by_id = real
+            regate._changed_rows = real
         self.assertEqual(db.get_job(self.soft)["gated"], 1)
         self.assertIn("skipped 1", out)
+
+    def test_rank_uses_inputs_current_at_write_time(self):
+        # A rank input changed after the scan (analysis unchanged) must be
+        # what the written rank is computed from, not the scan-time value.
+        real = regate._changed_rows
+
+        def scan_then_change_fit():
+            rows = list(real())
+            with db.cursor() as conn:
+                conn.execute("UPDATE jobs SET fit_score = 10, desirability_score = 10 "
+                             "WHERE id = ?", (self.soft,))
+            return iter(rows)
+
+        regate._changed_rows = scan_then_change_fit
+        try:
+            _run()
+        finally:
+            regate._changed_rows = real
+        row = db.get_job(self.soft)
+        self.assertEqual(row["gated"], 0)
+        fresh = ranking.compute_rank_score(
+            10, row["posted_at"], db.get_platform_stats(row["ats_platform"]),
+            discovered_at=row["discovered_at"], desirability_score=10,
+            gated=False, company=row["company"])
+        self.assertAlmostEqual(row["rank_score"], fresh, places=3)
 
     def test_dry_run_writes_nothing(self):
         rc, out = _run("--dry-run")
