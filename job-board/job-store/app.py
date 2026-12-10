@@ -213,14 +213,54 @@ def _normalize_analysis(analysis):
     }
 
 
+def _gate_view(g):
+    """(gate name, quoted evidence) for one stored gate failure, whatever its
+    shape — pre-scored POSTs aren't held to the schema."""
+    if isinstance(g, dict):
+        return {"gate": str(g.get("gate") or "gate"), "evidence": str(g.get("evidence") or "")}
+    return {"gate": str(g), "evidence": ""}
+
+
+def _gate_views(analysis):
+    """Split a row's stored gate failures into the ones that floor its rank
+    (hard) and the ones that are only recorded (soft, see ranking.is_soft_gate),
+    so the board can say WHY a row ranks where it does."""
+    raw = analysis.get("gate_failures") if isinstance(analysis, dict) else None
+    if not isinstance(raw, (list, tuple)):
+        # Non-list shapes: ranking treats any truthy value as one hard gate.
+        return [_gate_view(g) for g in ranking.hard_gate_failures(raw)], []
+    # One pass, same rule as ranking.hard_gate_failures (linear, so a large
+    # stored list can't make the uncapped GET /jobs slow).
+    hard, soft = [], []
+    for g in raw:
+        name = g.get("gate") if isinstance(g, dict) else g
+        (soft if ranking.is_soft_gate(name) else hard).append(_gate_view(g))
+    return hard, soft
+
+
 def _decorate(job):
     """Add derived fields the template needs without round-tripping JSON in Jinja."""
     analysis = db.parse_analysis(job.get("analysis_json"))
+    if not isinstance(analysis, dict):
+        analysis = {}
     normalized = _normalize_analysis(analysis)
     job["summary"] = normalized["summary"]
     job["recommendation"] = (
         normalized["recommendation"] or _derive_recommendation(job.get("fit_score"))
     )
+    # The badge must agree with the rank. A floored row used to show a
+    # fit-derived "strong match" next to a rank of 4; say "floored" instead,
+    # and list the gates that did it right under the summary.
+    if job.get("gated"):
+        job["recommendation"] = "floored"
+    job["hard_gates"], job["soft_gates"] = _gate_views(analysis)
+    # Floored under an older gate rule: rows scored before #78 were floored by
+    # ANY gate failure, so until regate.py re-checks them a row can be gated
+    # with only soft gates stored. Say so rather than show an unexplained floor.
+    job["floor_unexplained"] = bool(job.get("gated")) and not job["hard_gates"]
+    job["desirability_explanation"] = str(analysis.get("desirability_explanation") or "")
+    pace = analysis.get("pace_signals")
+    job["pace_signals"] = [str(p) for p in pace] if isinstance(pace, list) else []
     job["strengths"] = normalized["strengths"]
     job["gaps"] = normalized["gaps"]
     job["age_label"] = _age_label(job.get("posted_at"), job.get("discovered_at"))
@@ -248,6 +288,13 @@ def _with_live_rank(jobs):
             company=job.get("company"),
         )
     return jobs
+
+
+# Open rows rendered per inbox page. Every open row is still ranked and sorted
+# (so the order is unchanged), but rendering all of them made the page ~16 MB
+# and ~3 s at ~4.5k open rows, paid again on every Mark applied / Dismiss
+# redirect. ?show=all renders everything.
+INBOX_PAGE_SIZE = 200
 
 
 def _slug(value):
@@ -306,6 +353,11 @@ def index():
                 ),
             )
 
+    total_in_view = len(jobs)
+    show_all = request.args.get("show") == "all"
+    if not show_all:
+        jobs = jobs[:INBOX_PAGE_SIZE]
+
     cleanup_days = int(db.get_setting(CLEANUP_DAYS_KEY) or DEFAULT_CLEANUP_DAYS)
     # Encoded by /admin/cleanup as "age,dead,total" so we can render a
     # one-line summary without needing a session/flash mechanism.
@@ -327,6 +379,8 @@ def index():
         cleanup_days=cleanup_days,
         cleanup_summary=cleanup_summary,
         extension_available=_extension_xpi() is not None,
+        total_in_view=total_in_view,
+        show_all=show_all,
     )
 
 
