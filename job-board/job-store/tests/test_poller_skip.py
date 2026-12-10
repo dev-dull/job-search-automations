@@ -109,5 +109,29 @@ class SeenKeysFetchTest(unittest.TestCase):
             self.assertEqual(poller._seen_keys("http://x"), {"gh:7"})
 
 
+class DetailFetchFailureTest(unittest.TestCase):
+    """An adapter whose fetch_description raises (Workday, after its retry)
+    must surface the real cause in the run summary, not "description too
+    short to score"."""
+
+    def test_raised_cause_reaches_the_summary(self):
+        job = dict(_gh(1), description="")
+        adapter = _fake_adapter([job])
+        def boom(_job):
+            raise OSError("429 Too Many Requests")
+        adapter.fetch_description = boom
+        with mock.patch.dict(poller.ADAPTERS, {"fake": adapter}), \
+             mock.patch.object(poller, "_post_score") as post, \
+             mock.patch.object(poller, "_post_json", return_value={}):
+            summary = poller.poll_target(
+                _target(), backend="http://x", seen_keys=set(), dry_run=False,
+                max_new=None, location_allowlist=["United States"],
+                location_denylist=[])
+        post.assert_not_called()
+        self.assertEqual(summary["errors"], 1)
+        self.assertIn("429 Too Many Requests", " ".join(summary["error_detail"]))
+        self.assertNotIn("too short", " ".join(summary["error_detail"]))
+
+
 if __name__ == "__main__":
     unittest.main()

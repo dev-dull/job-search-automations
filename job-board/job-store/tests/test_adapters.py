@@ -11,6 +11,7 @@ calls and need no credentials.
 import os
 import sys
 import unittest
+import urllib.error
 from unittest import mock
 
 # Make the job-store package root importable when the test is run directly
@@ -96,18 +97,18 @@ class WorkdayPaginationTest(unittest.TestCase):
         self.assertEqual(m.call_count, workday.MAX_PAGES)
 
 
-if __name__ == "__main__":
-    unittest.main()
 
+class WorkdayFetchDescriptionTest(unittest.TestCase):
+    """Detail fetches are spaced out per host; a transient failure is retried
+    once; a persistent or permanent one RAISES so the poller records the real
+    cause instead of "description too short to score"."""
 
-class WorkdayFetchDescriptionRetryTest(unittest.TestCase):
-    """A transient detail-fetch failure is retried once; a persistent one still
-    returns "" (the adapter contract) but logs the real cause instead of being
-    reported downstream as "description too short to score"."""
-
-    JOB = {"_host": "intel.wd1.myworkdayjobs.com", "_site": "External",
-           "_external_path": "/job/US-OR-Hillsboro/Engineer_JR1"}
+    JOB = {"_host": "acme.wd1.myworkdayjobs.com", "_site": "External",
+           "_external_path": "/job/Remote/Engineer_JR1"}
     BODY = {"jobPostingInfo": {"jobDescription": "<p>" + "x" * 300 + "</p>"}}
+
+    def setUp(self):
+        workday._last_detail_at.clear()
 
     def test_transient_failure_is_retried(self):
         with mock.patch.object(workday, "_http_json",
@@ -115,18 +116,24 @@ class WorkdayFetchDescriptionRetryTest(unittest.TestCase):
              mock.patch.object(workday.time, "sleep") as sleep:
             desc = workday.fetch_description(dict(self.JOB))
         self.assertEqual(m.call_count, 2)
-        sleep.assert_called_once()
+        self.assertIn(mock.call(workday.DETAIL_RETRY_DELAY_SEC), sleep.call_args_list)
         self.assertGreaterEqual(len(desc), 300)
 
-    def test_persistent_failure_returns_empty_and_logs_cause(self):
-        import io
-        from contextlib import redirect_stderr
-        err = io.StringIO()
-        with mock.patch.object(workday, "_http_json", side_effect=OSError("timed out")), \
-             mock.patch.object(workday.time, "sleep"), redirect_stderr(err):
-            desc = workday.fetch_description(dict(self.JOB))
-        self.assertEqual(desc, "")
-        self.assertIn("timed out", err.getvalue())
+    def test_persistent_failure_raises_the_cause(self):
+        with mock.patch.object(workday, "_http_json", side_effect=OSError("timed out")) as m, \
+             mock.patch.object(workday.time, "sleep"):
+            with self.assertRaisesRegex(OSError, "timed out"):
+                workday.fetch_description(dict(self.JOB))
+        self.assertEqual(m.call_count, 2)
+
+    def test_permanent_failure_is_not_retried(self):
+        gone = urllib.error.HTTPError("u", 404, "Not Found", None, None)
+        with mock.patch.object(workday, "_http_json", side_effect=gone) as m, \
+             mock.patch.object(workday.time, "sleep") as sleep:
+            with self.assertRaises(urllib.error.HTTPError):
+                workday.fetch_description(dict(self.JOB))
+        self.assertEqual(m.call_count, 1)
+        sleep.assert_not_called()
 
     def test_success_needs_no_retry(self):
         with mock.patch.object(workday, "_http_json", return_value=self.BODY) as m, \
@@ -134,3 +141,18 @@ class WorkdayFetchDescriptionRetryTest(unittest.TestCase):
             workday.fetch_description(dict(self.JOB))
         self.assertEqual(m.call_count, 1)
         sleep.assert_not_called()
+
+    def test_back_to_back_calls_to_one_host_are_spaced(self):
+        other = dict(self.JOB, _host="other.wd5.myworkdayjobs.com")
+        with mock.patch.object(workday, "_http_json", return_value=self.BODY), \
+             mock.patch.object(workday.time, "monotonic", return_value=100.0), \
+             mock.patch.object(workday.time, "sleep") as sleep:
+            workday.fetch_description(dict(self.JOB))
+            workday.fetch_description(other)          # different host: no wait
+            sleep.assert_not_called()
+            workday.fetch_description(dict(self.JOB))  # same host, no time passed
+        sleep.assert_called_once_with(workday.DETAIL_MIN_INTERVAL_SEC)
+
+
+if __name__ == "__main__":
+    unittest.main()
