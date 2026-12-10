@@ -170,6 +170,11 @@ def _location_allowed(loc: str, allowlist: list[str], denylist: list[str]) -> st
     return None
 
 
+# _post_score's error prefix for a read timeout; poll_target matches on it to
+# mark the posting seen for the rest of the run.
+SCORE_TIMEOUT_PREFIX = "timeout after 120s"
+
+
 def _post_score(backend: str, job: dict, target_name: str) -> tuple[bool, dict | str]:
     payload = {
         "url": job["url"],
@@ -200,7 +205,7 @@ def _post_score(backend: str, job: dict, target_name: str) -> tuple[bool, dict |
         # would otherwise abort the whole run. Count it against this posting
         # only. The backend still finishes and stores the score, so the next
         # run's dedupe skips it; the timeout stays below the CronJob deadline.
-        return False, f"timeout after 120s: {e}"
+        return False, f"{SCORE_TIMEOUT_PREFIX}: {e}"
 
 
 def _exit_code(summaries: list[dict]) -> int:
@@ -335,7 +340,7 @@ def poll_target(target: dict, *, backend: str, seen_keys: set[str],
             fs = result.get("fit_score")
             print(f"    scored fit={fs}  {job['title']}")
         else:
-            if isinstance(result, str) and result.startswith("timeout"):
+            if isinstance(result, str) and result.startswith(SCORE_TIMEOUT_PREFIX):
                 # The backend may still be scoring it; don't let a duplicate
                 # listing later in this run submit the same posting again.
                 seen_keys.add(compute_dedupe_key(job["url"]))
