@@ -236,10 +236,10 @@ def _exit_code(summaries: list[dict]) -> int:
 
 
 def poll_target(target: dict, *, backend: str, seen_keys: set[str],
-    global _score_timeouts
                 dry_run: bool, max_new: int | None,
                 location_allowlist: list[str],
                 location_denylist: list[str]) -> dict:
+    global _score_timeouts
     name = target.get("name") or "unnamed"
     platform = target.get("ats_platform")
     adapter = ADAPTERS.get(platform)
