@@ -311,6 +311,22 @@ def list_jobs(identifier: dict[str, Any]) -> list[dict[str, Any]]:
     return out
 
 
+def _posting_removed(e: Exception) -> bool:
+    """True when a detail-fetch error means this one posting is gone: 404/410,
+    or Workday's 403 with errorCode S22 (see posting_dead()). Any other 403 is
+    treated as the host refusing us."""
+    if not isinstance(e, urllib.error.HTTPError):
+        return False
+    if e.code in (404, 410):
+        return True
+    if e.code != 403:
+        return False
+    try:
+        return b"S22" in (e.read() or b"")
+    except Exception:
+        return False
+
+
 def _space_out(host: str) -> None:
     """Sleep until DETAIL_MIN_INTERVAL_SEC has passed since the last detail
     call to this host."""
@@ -352,8 +368,9 @@ def fetch_description(job: dict[str, Any]) -> str:
             permanent = (isinstance(e, urllib.error.HTTPError)
                          and e.code in _NO_RETRY_STATUS)
             if attempt == 2 or permanent:
-                # A 404/410 is one removed posting, not the host refusing us.
-                if not (permanent and e.code in (404, 410)):
+                # A removed posting is not the host refusing us: don't charge
+                # the breaker for it.
+                if not _posting_removed(e):
                     _detail_failures[host] = _detail_failures.get(host, 0) + 1
                 raise
             time.sleep(DETAIL_RETRY_DELAY_SEC)

@@ -151,6 +151,20 @@ class ScoreTimeoutTest(unittest.TestCase):
         self.assertEqual(up.call_count, 2)  # second posting still attempted
         self.assertIn("timeout", " ".join(summary["error_detail"]))
 
+    def test_timed_out_posting_is_not_resubmitted_in_the_same_run(self):
+        # The same posting listed twice: after a timeout the backend may still
+        # be scoring it, so the second occurrence must be skipped.
+        jobs = [_gh(1), _gh(1)]
+        with mock.patch.dict(poller.ADAPTERS, {"fake": _fake_adapter(jobs)}), \
+             mock.patch.object(poller.urllib.request, "urlopen",
+                               side_effect=TimeoutError("timed out")) as up, \
+             mock.patch.object(poller, "_post_json", return_value={}):
+            poller.poll_target(
+                _target(), backend="http://x", seen_keys=set(), dry_run=False,
+                max_new=None, location_allowlist=["United States"],
+                location_denylist=[])
+        self.assertEqual(up.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

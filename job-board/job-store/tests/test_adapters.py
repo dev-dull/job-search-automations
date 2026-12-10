@@ -173,6 +173,30 @@ class WorkdayFetchDescriptionTest(unittest.TestCase):
                 with self.assertRaises(urllib.error.HTTPError):
                     workday.fetch_description(dict(self.JOB))
 
+    def test_workday_removal_403_does_not_count_but_refusal_does(self):
+        import io
+        n = workday.DETAIL_MAX_CONSECUTIVE_FAILURES
+
+        def err403(body):
+            return urllib.error.HTTPError("u", 403, "Forbidden", None, io.BytesIO(body))
+
+        removed = [err403(b'{"errorCode":"S22"}') for _ in range(n + 1)]
+        with mock.patch.object(workday, "_http_json", side_effect=removed), \
+             mock.patch.object(workday.time, "sleep"):
+            for _ in range(n + 1):
+                with self.assertRaises(urllib.error.HTTPError):
+                    workday.fetch_description(dict(self.JOB))
+        self.assertEqual(workday._detail_failures.get(self.JOB["_host"], 0), 0)
+
+        refused = [err403(b"Access denied") for _ in range(n)]
+        with mock.patch.object(workday, "_http_json", side_effect=refused), \
+             mock.patch.object(workday.time, "sleep"):
+            for _ in range(n):
+                with self.assertRaises(urllib.error.HTTPError):
+                    workday.fetch_description(dict(self.JOB))
+            with self.assertRaisesRegex(RuntimeError, "in a row"):
+                workday.fetch_description(dict(self.JOB))
+
     def test_back_to_back_calls_to_one_host_are_spaced(self):
         other = dict(self.JOB, _host="other.wd5.myworkdayjobs.com")
         with mock.patch.object(workday, "_http_json", return_value=self.BODY), \

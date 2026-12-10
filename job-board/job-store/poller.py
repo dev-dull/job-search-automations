@@ -335,6 +335,10 @@ def poll_target(target: dict, *, backend: str, seen_keys: set[str],
             fs = result.get("fit_score")
             print(f"    scored fit={fs}  {job['title']}")
         else:
+            if isinstance(result, str) and result.startswith("timeout"):
+                # The backend may still be scoring it; don't let a duplicate
+                # listing later in this run submit the same posting again.
+                seen_keys.add(compute_dedupe_key(job["url"]))
             summary["errors"] += 1
             summary["error_detail"].append(f"{job['title']}: {result}")
             print(f"    ERROR  {job['title']}: {result}")
