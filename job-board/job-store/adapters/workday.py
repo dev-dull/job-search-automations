@@ -42,6 +42,14 @@ DETAIL_MIN_INTERVAL_SEC = 1.0
 # request and the delay for nothing (see posting_dead()).
 _NO_RETRY_STATUS = (403, 404, 410)
 _last_detail_at: dict[str, float] = {}
+# Circuit breaker: after this many postings in a row whose detail fetch failed
+# on one host, stop calling that host for the rest of the process (one poller
+# run). Each failure can cost two full timeouts plus delays, and failed
+# fetches don't count toward the poller's --max-new, so a tenant that keeps
+# failing could otherwise eat the CronJob's whole deadline — and hammering a
+# host that is refusing us is exactly what the politeness rules forbid.
+DETAIL_MAX_CONSECUTIVE_FAILURES = 3
+_detail_failures: dict[str, int] = {}
 PAGE_SIZE = 20
 # Safety cap. Workday tenants can have hundreds of openings; a runaway scrape
 # would slow each poll cycle significantly. Each page is one HTTP call; each
@@ -330,6 +338,10 @@ def fetch_description(job: dict[str, Any]) -> str:
     # retry for transient errors, then RAISE. The poller already catches a
     # fetch_description() exception and records "detail fetch failed for
     # <title>: <cause>" in its run summary.
+    if _detail_failures.get(host, 0) >= DETAIL_MAX_CONSECUTIVE_FAILURES:
+        raise RuntimeError(
+            f"skipped: {DETAIL_MAX_CONSECUTIVE_FAILURES} detail fetches in a row "
+            f"failed on {host} this run")
     url = _detail_url(host, site, ext)
     for attempt in (1, 2):
         _space_out(host)
@@ -340,7 +352,11 @@ def fetch_description(job: dict[str, Any]) -> str:
             permanent = (isinstance(e, urllib.error.HTTPError)
                          and e.code in _NO_RETRY_STATUS)
             if attempt == 2 or permanent:
+                # A 404/410 is one removed posting, not the host refusing us.
+                if not (permanent and e.code in (404, 410)):
+                    _detail_failures[host] = _detail_failures.get(host, 0) + 1
                 raise
             time.sleep(DETAIL_RETRY_DELAY_SEC)
+    _detail_failures[host] = 0
     info = detail.get("jobPostingInfo") or {}
     return _strip_html(info.get("jobDescription") or "")

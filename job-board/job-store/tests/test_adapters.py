@@ -109,6 +109,7 @@ class WorkdayFetchDescriptionTest(unittest.TestCase):
 
     def setUp(self):
         workday._last_detail_at.clear()
+        workday._detail_failures.clear()
 
     def test_transient_failure_is_retried(self):
         with mock.patch.object(workday, "_http_json",
@@ -141,6 +142,36 @@ class WorkdayFetchDescriptionTest(unittest.TestCase):
             workday.fetch_description(dict(self.JOB))
         self.assertEqual(m.call_count, 1)
         sleep.assert_not_called()
+
+    def test_host_is_skipped_after_consecutive_failures(self):
+        n = workday.DETAIL_MAX_CONSECUTIVE_FAILURES
+        with mock.patch.object(workday, "_http_json", side_effect=OSError("timed out")) as m, \
+             mock.patch.object(workday.time, "sleep"):
+            for _ in range(n):
+                with self.assertRaises(OSError):
+                    workday.fetch_description(dict(self.JOB))
+            calls = m.call_count
+            with self.assertRaisesRegex(RuntimeError, "in a row"):
+                workday.fetch_description(dict(self.JOB))
+            self.assertEqual(m.call_count, calls)  # no request once tripped
+            # another host is unaffected
+            other = dict(self.JOB, _host="other.wd5.myworkdayjobs.com")
+            with self.assertRaises(OSError):
+                workday.fetch_description(other)
+
+    def test_success_resets_and_404s_do_not_count(self):
+        gone = urllib.error.HTTPError("u", 404, "Not Found", None, None)
+        n = workday.DETAIL_MAX_CONSECUTIVE_FAILURES
+        effects = [OSError("x"), OSError("x")] * (n - 1) + [self.BODY] + [gone] * (n + 1)
+        with mock.patch.object(workday, "_http_json", side_effect=effects), \
+             mock.patch.object(workday.time, "sleep"):
+            for _ in range(n - 1):
+                with self.assertRaises(OSError):
+                    workday.fetch_description(dict(self.JOB))
+            workday.fetch_description(dict(self.JOB))  # success resets
+            for _ in range(n + 1):  # removed postings never trip the breaker
+                with self.assertRaises(urllib.error.HTTPError):
+                    workday.fetch_description(dict(self.JOB))
 
     def test_back_to_back_calls_to_one_host_are_spaced(self):
         other = dict(self.JOB, _host="other.wd5.myworkdayjobs.com")
