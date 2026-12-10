@@ -212,7 +212,7 @@ class ScoreTimeoutTest(unittest.TestCase):
         self.assertEqual(summary["scored"], 1)
         self.assertTrue(summary.get("scoring_stopped"))
 
-    def test_bound_reached_on_the_last_posting_still_exits_one(self):
+    def test_bound_reached_on_the_last_posting_still_exits_nonzero(self):
         jobs = [_gh(1), _gh(2)]  # both time out; nothing left to skip
         with mock.patch.dict(poller.ADAPTERS, {"fake": _fake_adapter(jobs)}), \
              mock.patch.object(poller.urllib.request, "urlopen",
