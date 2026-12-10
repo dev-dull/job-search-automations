@@ -174,6 +174,26 @@ article.rec-skip         .rank-col .rank { color: #721c24; }
 .rec-pill.rec-consider     { background: #d1ecf1; color: #0c5460; }
 .rec-pill.rec-weak_match   { background: #fff3cd; color: #856404; }
 .rec-pill.rec-skip         { background: #f8d7da; color: #721c24; }
+.rec-pill.rec-floored      { background: #e2e3e5; color: #383d41; }
+article.rec-floored .rank-col .rank { color: #6c757d; }
+
+/* Why a row ranks where it does: hard gates floor it, soft gates are notes. */
+.gates { font-size: 13px; margin: 6px 0 2px; display: flex; gap: 8px; align-items: baseline; }
+.gates ul { margin: 0; padding: 0; list-style: none; }
+.gates li { margin-bottom: 2px; }
+.gates code { font-size: 12px; background: #f1f1f1; padding: 0 4px; border-radius: 3px; }
+.gates-label { flex: none; font-size: 11px; font-weight: 600; text-transform: uppercase;
+               letter-spacing: 0.5px; padding: 1px 6px; border-radius: 3px; }
+.gates-hard .gates-label { background: #f8d7da; color: #721c24; }
+.gates-soft .gates-label { background: #eee; color: #555; }
+.gates-soft { color: #666; }
+
+.pace { margin: 4px 0; display: flex; flex-wrap: wrap; gap: 4px; }
+.pace-chip { font-size: 11px; padding: 1px 6px; border-radius: 3px; background: #eee; color: #555; }
+.pace-chip.pace-red   { background: #fbe9e9; color: #8a1f1f; }
+.pace-chip.pace-green { background: #e6f4ea; color: #1e5631; }
+
+.page-note { font-size: 13px; color: #555; margin-top: 6px; }
 
 .summary {
   background: #f7f7f7;
