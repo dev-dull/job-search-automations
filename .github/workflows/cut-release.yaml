@@ -19,11 +19,18 @@ jobs:
         with:
           fetch-depth: 0
 
+      # The built-in GITHUB_TOKEN (with the job's contents: write) is enough
+      # here, as it already is for sign-extension.yaml's plugin release.
+      # REPO_TOKEN exists for checking out the resume repo in the
+      # score/cover-letter workflows; releases don't need a PAT. The one
+      # limitation of GITHUB_TOKEN — events it creates don't trigger other
+      # workflows — doesn't matter: nothing runs on v* tags or releases
+      # (sign-extension.yaml triggers on plugin-v* tags only).
       - name: Bump version and push tag
         id: bump_version
         uses: anothrNick/github-tag-action@1.71.0
         env:
-          GITHUB_TOKEN: ${{ secrets.REPO_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DEFAULT_BUMP: ${{ github.event.inputs.version_type }}
           WITH_V: true
 
@@ -31,8 +38,8 @@ jobs:
         # There has to be a better way to do this, but none of the tagging actions appear to support this natively.
         if: ${{ steps.bump_version.outputs.new_tag != '' }}
         run: |
-          # Configure git to use the GITHUB_TOKEN for authentication
-          # git config --global url."https://x-access-token:${{ secrets.REPO_TOKEN }}@github.com/".insteadOf "https://github.com/"
+          # git push authenticates with the GITHUB_TOKEN that actions/checkout
+          # persisted in the local git config.
 
           # Extract major, minor, and patch versions
           NEW_TAG=${{ steps.bump_version.outputs.new_tag }}
@@ -45,13 +52,12 @@ jobs:
           git tag -f "${MAJOR}.${MINOR}"
           git push origin --force "${MAJOR}" "${MAJOR}.${MINOR}"
         env:
-          # TODO: with the 'contents: write' permission, the secrets.GITHUB_TOKEN _should_ be sufficient.
-          GITHUB_TOKEN: ${{ secrets.REPO_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Cut Release
         uses: softprops/action-gh-release@v3
         with:
-          token: ${{ secrets.REPO_TOKEN }}
+          token: ${{ secrets.GITHUB_TOKEN }}
           tag_name: ${{ steps.bump_version.outputs.new_tag }}
           generate_release_notes: true
           files: '*'  # TODO: Narrow scope to specific action directories
