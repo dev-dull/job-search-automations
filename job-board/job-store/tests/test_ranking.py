@@ -176,6 +176,20 @@ class SoftGateTest(unittest.TestCase):
         self.assertFalse(ranking.is_gated(None))
 
 
+class NonNumericScoreTest(unittest.TestCase):
+    """Stored scores from a pre-scored POST may not be numbers; ranking must
+    treat them as missing instead of raising (the inbox ranks every row)."""
+
+    def test_non_numeric_desirability_is_ignored(self):
+        self.assertEqual(
+            ranking.compute_rank_score(80, _iso(0), PARKED, desirability_score="high"),
+            ranking.compute_rank_score(80, _iso(0), PARKED))
+
+    def test_non_numeric_fit_has_no_rank(self):
+        self.assertIsNone(ranking.compute_rank_score("80", _iso(0), PARKED))
+        self.assertIsNone(ranking.compute_rank_score(True, _iso(0), PARKED))
+
+
 class PendingDesirabilityTest(unittest.TestCase):
     """A missing desirability score with preferences configured means the row
     hasn't been evaluated on the axis that drives ranking — discount it rather

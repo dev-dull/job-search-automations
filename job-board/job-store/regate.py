@@ -40,6 +40,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import sys
 from collections import Counter
 from pathlib import Path
@@ -71,11 +72,21 @@ def _changed_rows():
                 gates = ", ".join(
                     str(g.get("gate") if isinstance(g, dict) else g)
                     for g in (raw if isinstance(raw, (list, tuple)) else [raw]))
-                label = (f"{row['company'] or '?'} - {row['title'] or '?'} "
-                         f"[{gates}]")
+                label = (f"{_printable(row['company'] or '?')} - "
+                         f"{_printable(row['title'] or '?')} "
+                         f"[{_printable(gates)}]")
                 yield row["id"], old, new, label, _digest(row["analysis_json"])
     finally:
         conn.close()
+
+
+_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _printable(value):
+    """Escape control characters (newlines included) in stored text, which
+    can come from a posting, so one --list entry can't pose as several."""
+    return _CONTROL.sub(lambda m: repr(m.group())[1:-1], str(value))
 
 
 def _digest(analysis_json):

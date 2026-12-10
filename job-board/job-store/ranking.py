@@ -220,6 +220,13 @@ def platform_factor(platform_callbacks, platform_applied, global_callback_rate):
     return max(PLATFORM_FACTOR_MIN, min(PLATFORM_FACTOR_MAX, raw))
 
 
+def _number(value):
+    """value if it is a real number (not a bool), else None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return value
+
+
 def compute_rank_score(fit_score, posted_at, platform_stats, discovered_at=None,
                        desirability_score=None, gated=False, company=None):
     """
@@ -237,6 +244,11 @@ def compute_rank_score(fit_score, posted_at, platform_stats, discovered_at=None,
     `company` enables the COMPANY_ADJUSTMENTS_PATH nudge. Result is clamped to
     0-100 so the platform factor can never push a rank above scale.
     """
+    # A pre-scored POST isn't held to the scoring schema, so a stored score can
+    # be non-numeric. Treat it as missing rather than raising: this runs for
+    # every open row on each inbox load, so one bad row would break the page.
+    fit_score = _number(fit_score)
+    desirability_score = _number(desirability_score)
     if fit_score is None:
         return None
     if gated:

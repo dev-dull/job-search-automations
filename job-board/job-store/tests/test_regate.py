@@ -129,6 +129,22 @@ class RegateTest(unittest.TestCase):
         self.assertEqual(db.get_job(self.soft)["gated"], 0)  # valid rows still applied
         self.assertEqual(db.get_job(bad)["gated"], 1)        # old rule: truthy floors
 
+    def test_list_escapes_control_characters(self):
+        with db.cursor() as conn:
+            conn.execute("UPDATE jobs SET title = ? WHERE id = ?",
+                         ("T1\n  99: gated->ungated  Fake", self.soft))
+        _, out = _run("--dry-run", "--list")
+        self.assertIn("T1\\n  99", out)
+        entries = [l for l in out.splitlines() if l.startswith("  ") and ": " in l]
+        self.assertEqual(len(entries), 1)  # the newline didn't forge a second entry
+
+    def test_non_numeric_desirability_does_not_abort_apply(self):
+        with db.cursor() as conn:
+            conn.execute("UPDATE jobs SET desirability_score = 'high' WHERE id = ?",
+                         (self.soft,))
+        _run()
+        self.assertEqual(db.get_job(self.soft)["gated"], 0)
+
     def test_dry_run_writes_nothing(self):
         rc, out = _run("--dry-run")
         self.assertEqual(rc, 0)
