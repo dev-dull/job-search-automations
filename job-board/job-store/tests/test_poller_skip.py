@@ -212,6 +212,19 @@ class ScoreTimeoutTest(unittest.TestCase):
         self.assertEqual(summary["scored"], 1)
         self.assertTrue(summary.get("scoring_stopped"))
 
+    def test_bound_reached_on_the_last_posting_still_exits_one(self):
+        jobs = [_gh(1), _gh(2)]  # both time out; nothing left to skip
+        with mock.patch.dict(poller.ADAPTERS, {"fake": _fake_adapter(jobs)}), \
+             mock.patch.object(poller.urllib.request, "urlopen",
+                               side_effect=TimeoutError("t")), \
+             mock.patch.object(poller, "_post_json", return_value={}):
+            summary = poller.poll_target(
+                _target(), backend="http://x", seen_keys=set(), dry_run=False,
+                max_new=None, location_allowlist=["United States"],
+                location_denylist=[])
+        self.assertFalse(summary.get("scoring_stopped"))
+        self.assertEqual(poller._exit_code([summary]), 1)
+
     def test_ordinary_per_posting_errors_still_exit_zero(self):
         self.assertEqual(poller._exit_code([{"errors": 3}]), 0)
 

@@ -217,6 +217,13 @@ def _post_score(backend: str, job: dict, target_name: str) -> tuple[bool, dict |
         return False, f"{SCORE_TIMEOUT_PREFIX}: {e}"
 
 
+def _scoring_stopped(summaries: list[dict]) -> bool:
+    """The run hit MAX_SCORE_TIMEOUTS — including when the last timeout was on
+    the run's final posting, so no later posting was skipped to set the flag."""
+    return (_score_timeouts >= MAX_SCORE_TIMEOUTS
+            or any(s.get("scoring_stopped") for s in summaries))
+
+
 def _exit_code(summaries: list[dict]) -> int:
     """Exit 0 unless the run was *systemically* broken.
 
@@ -233,7 +240,7 @@ def _exit_code(summaries: list[dict]) -> int:
     scorer being unhealthy, not one bad posting. A dead backend already fails
     earlier, when the initial /companies.json and /jobs/urls reads raise.
     """
-    if any(s.get("scoring_stopped") for s in summaries):
+    if _scoring_stopped(summaries):
         return 1
     attempted = sum(1 for s in summaries if not s.get("skipped"))
     adapter_failures = sum(1 for s in summaries if s.get("adapter_error"))
@@ -483,9 +490,13 @@ def main(argv: list[str] | None = None) -> int:
 
     code = _exit_code(summaries)
     if code:
-        attempted = sum(1 for s in summaries if not s["skipped"])
-        print(f"\nFAIL: all {attempted} target(s) with an adapter errored "
-              f"(systemic failure).")
+        if _scoring_stopped(summaries):
+            print(f"\nFAIL: scoring stopped after {_score_timeouts} timeouts "
+                  f"this run (backend unhealthy).")
+        else:
+            attempted = sum(1 for s in summaries if not s["skipped"])
+            print(f"\nFAIL: all {attempted} target(s) with an adapter errored "
+                  f"(systemic failure).")
     elif total_errors:
         print("\n(partial errors above are non-fatal; the run succeeded)")
     return code
