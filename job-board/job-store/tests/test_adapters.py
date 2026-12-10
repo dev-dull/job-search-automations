@@ -198,6 +198,19 @@ class WorkdayFetchDescriptionTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "in a row"):
                 workday.fetch_description(dict(self.JOB))
 
+    def test_malformed_response_counts_and_does_not_reset(self):
+        n = workday.DETAIL_MAX_CONSECUTIVE_FAILURES
+        with mock.patch.object(workday, "_http_json",
+                               side_effect=[OSError("x"), OSError("x")] + [["not", "a", "dict"]] * n), \
+             mock.patch.object(workday.time, "sleep"):
+            with self.assertRaises(OSError):
+                workday.fetch_description(dict(self.JOB))
+            for _ in range(n - 1):
+                with self.assertRaises(ValueError):
+                    workday.fetch_description(dict(self.JOB))
+            with self.assertRaisesRegex(RuntimeError, "in a row"):
+                workday.fetch_description(dict(self.JOB))
+
     def test_back_to_back_calls_to_one_host_are_spaced(self):
         other = dict(self.JOB, _host="other.wd5.myworkdayjobs.com")
         with mock.patch.object(workday, "_http_json", return_value=self.BODY), \

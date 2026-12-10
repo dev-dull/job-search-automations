@@ -44,6 +44,18 @@ spec:
     spec:
       activeDeadlineSeconds: {{ $p.activeDeadlineSeconds }}
       backoffLimit: 2
+      # Exit 3 = scoring stopped after repeated timeouts (poller.py
+      # EXIT_SCORING_STOPPED). Fail the Job without a retry: a fresh pod would
+      # resubmit postings the backend may still be scoring, adding pressure on
+      # its threads (and health probe) instead of relieving it. Other failures
+      # keep the normal backoffLimit retries.
+      podFailurePolicy:
+        rules:
+          - action: FailJob
+            onExitCodes:
+              containerName: poller
+              operator: In
+              values: [3]
       template:
         metadata:
           labels:

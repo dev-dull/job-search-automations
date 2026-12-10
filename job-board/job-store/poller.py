@@ -181,6 +181,11 @@ SCORE_TIMEOUT_PREFIX = "timeout after 120s"
 # run. The count is a run TOTAL, never reset: a later fast response doesn't
 # prove the abandoned calls have finished, so only a total bounds them.
 MAX_SCORE_TIMEOUTS = 2
+# Exit code for a run stopped by MAX_SCORE_TIMEOUTS. Distinct from the generic
+# 1 so the CronJob's podFailurePolicy can fail the Job WITHOUT a retry: a
+# replacement pod starts with a fresh count and would resubmit postings the
+# backend may still be scoring from the abandoned calls.
+EXIT_SCORING_STOPPED = 3
 _score_timeouts = 0  # total, across targets, for this process
 
 
@@ -241,7 +246,7 @@ def _exit_code(summaries: list[dict]) -> int:
     earlier, when the initial /companies.json and /jobs/urls reads raise.
     """
     if _scoring_stopped(summaries):
-        return 1
+        return EXIT_SCORING_STOPPED
     attempted = sum(1 for s in summaries if not s.get("skipped"))
     adapter_failures = sum(1 for s in summaries if s.get("adapter_error"))
     return 1 if attempted and adapter_failures == attempted else 0

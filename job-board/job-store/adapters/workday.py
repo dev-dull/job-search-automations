@@ -383,6 +383,12 @@ def fetch_description(job: dict[str, Any]) -> str:
                     _detail_failures[host] = _detail_failures.get(host, 0) + 1
                 raise
             time.sleep(DETAIL_RETRY_DELAY_SEC)
+    # Reset the breaker only for a well-formed response; a malformed one is a
+    # failure of the host, not a success that should erase counted failures.
+    if not isinstance(detail, dict):
+        _detail_failures[host] = _detail_failures.get(host, 0) + 1
+        raise ValueError(f"unexpected detail response from {host}: "
+                         f"{type(detail).__name__}")
     _detail_failures[host] = 0
     info = detail.get("jobPostingInfo") or {}
     return _strip_html(info.get("jobDescription") or "")

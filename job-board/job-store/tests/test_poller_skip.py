@@ -186,7 +186,7 @@ class ScoreTimeoutTest(unittest.TestCase):
         self.assertEqual(up.call_count, poller.MAX_SCORE_TIMEOUTS)
         self.assertEqual(summary["errors"], 5)
         self.assertIn("not submitted", " ".join(summary["error_detail"]))
-        self.assertEqual(poller._exit_code([summary]), 1)  # systemic, not per-posting
+        self.assertEqual(poller._exit_code([summary]), poller.EXIT_SCORING_STOPPED)  # systemic, not per-posting
 
     def test_a_later_success_does_not_reset_the_bound(self):
         # timeout, success, timeout -> stop: the first abandoned call may
@@ -223,7 +223,7 @@ class ScoreTimeoutTest(unittest.TestCase):
                 max_new=None, location_allowlist=["United States"],
                 location_denylist=[])
         self.assertFalse(summary.get("scoring_stopped"))
-        self.assertEqual(poller._exit_code([summary]), 1)
+        self.assertEqual(poller._exit_code([summary]), poller.EXIT_SCORING_STOPPED)
 
     def test_ordinary_per_posting_errors_still_exit_zero(self):
         self.assertEqual(poller._exit_code([{"errors": 3}]), 0)
