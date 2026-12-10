@@ -62,6 +62,35 @@ class RegateTest(unittest.TestCase):
         _run()
         self.assertEqual(db.get_job(self.excluded)["gated"], 1)
 
+    def test_list_names_each_flip(self):
+        _, out = _run("--dry-run", "--list")
+        self.assertIn("gated->ungated", out)
+        self.assertIn("T1 [role-family, required-qualification]", out)
+        self.assertNotIn("T2", out)  # hard failure: no flip
+
+    def test_row_rescored_mid_run_keeps_its_newer_verdict(self):
+        # Simulate the backend storing a new verdict between the scan and the
+        # write: the conditional UPDATE must leave it alone.
+        real = regate._rows_by_id
+
+        def rescore_then_read(ids):
+            # The re-score finds a hard failure: gated stays 1, so a check on
+            # `gated` alone would not notice and regate would un-floor it.
+            hard = {"candidate_score": 70, "gate_failures": [
+                {"gate": "location", "evidence": "onsite in X"}]}
+            with db.cursor() as conn:
+                conn.execute("UPDATE jobs SET gated = 1, analysis_json = ? "
+                             "WHERE id = ?", (json.dumps(hard), self.soft))
+            return real(ids)
+
+        regate._rows_by_id = rescore_then_read
+        try:
+            _, out = _run()
+        finally:
+            regate._rows_by_id = real
+        self.assertEqual(db.get_job(self.soft)["gated"], 1)
+        self.assertIn("skipped 1", out)
+
     def test_dry_run_writes_nothing(self):
         rc, out = _run("--dry-run")
         self.assertEqual(rc, 0)

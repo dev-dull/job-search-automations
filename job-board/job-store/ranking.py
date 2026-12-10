@@ -82,16 +82,16 @@ GATED_RANK_FACTOR = 0.05
 # Soft gates: failures that are RECORDED (and kept in analysis_json for the
 # board to explain) but do NOT floor the rank.
 #
-# role-family and required-qualification together floored ~98% of every
-# scored posting on a real board (Oct-Dec 2026), including in-field roles the
-# candidate wanted: the scorer reads "excluded role family" as anything outside
-# the stated target titles, and "a required qualification the candidate lacks"
-# fires on almost any posting with a long requirements list. Neither is a true
-# disqualification the way location, onsite or level are.
+# role-family and required-qualification together can floor nearly every
+# scored posting, including in-field roles the candidate wants: the scorer
+# reads "excluded role family" as anything outside the stated target titles,
+# and "a required qualification the candidate lacks" fires on almost any
+# posting with a long requirements list. Neither is a true disqualification
+# the way location, onsite or level are.
 #
 # They don't need a penalty of their own: a soft-gated posting's desirability
-# score already carries the preference mismatch (median 5 vs 62 for ungated on
-# that board), so the ordinary fit/desirability blend ranks it low without the
+# score already carries the preference mismatch (it scores far below ungated
+# postings), so the ordinary fit/desirability blend ranks it low without the
 # floor. Everything else — level, location, timezone, onsite, travel, and named
 # deal-breakers such as people-management or sales — stays hard.
 #
