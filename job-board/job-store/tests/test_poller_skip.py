@@ -10,6 +10,7 @@ count as seen.
 Run with: python3 -m unittest discover -s tests
 """
 
+import io
 import os
 import sys
 import types
@@ -182,9 +183,37 @@ class ScoreTimeoutTest(unittest.TestCase):
                 _target(), backend="http://x", seen_keys=set(), dry_run=False,
                 max_new=None, location_allowlist=["United States"],
                 location_denylist=[])
-        self.assertEqual(up.call_count, poller.MAX_CONSECUTIVE_SCORE_TIMEOUTS)
+        self.assertEqual(up.call_count, poller.MAX_SCORE_TIMEOUTS)
         self.assertEqual(summary["errors"], 5)
         self.assertIn("not submitted", " ".join(summary["error_detail"]))
+        self.assertEqual(poller._exit_code([summary]), 1)  # systemic, not per-posting
+
+    def test_a_later_success_does_not_reset_the_bound(self):
+        # timeout, success, timeout -> stop: the first abandoned call may
+        # still be running, so a fast response is not proof of recovery.
+        jobs = [_gh(i) for i in range(1, 6)]
+        responses = iter([TimeoutError("t"), None, TimeoutError("t")])
+
+        def fake_urlopen(req, timeout=None):
+            r = next(responses)
+            if isinstance(r, Exception):
+                raise r
+            return mock.MagicMock(__enter__=lambda s: io.BytesIO(b'{"fit_score": 80}'),
+                                  __exit__=lambda *a: False)
+
+        with mock.patch.dict(poller.ADAPTERS, {"fake": _fake_adapter(jobs)}), \
+             mock.patch.object(poller.urllib.request, "urlopen", side_effect=fake_urlopen) as up, \
+             mock.patch.object(poller, "_post_json", return_value={}):
+            summary = poller.poll_target(
+                _target(), backend="http://x", seen_keys=set(), dry_run=False,
+                max_new=None, location_allowlist=["United States"],
+                location_denylist=[])
+        self.assertEqual(up.call_count, 3)
+        self.assertEqual(summary["scored"], 1)
+        self.assertTrue(summary.get("scoring_stopped"))
+
+    def test_ordinary_per_posting_errors_still_exit_zero(self):
+        self.assertEqual(poller._exit_code([{"errors": 3}]), 0)
 
 
 if __name__ == "__main__":
