@@ -248,6 +248,10 @@ def _decorate(job):
     if job.get("gated"):
         job["recommendation"] = "floored"
     job["hard_gates"], job["soft_gates"] = _gate_views(analysis)
+    # Floored under an older gate rule: rows scored before #78 were floored by
+    # ANY gate failure, so until regate.py re-checks them a row can be gated
+    # with only soft gates stored. Say so rather than show an unexplained floor.
+    job["floor_unexplained"] = bool(job.get("gated")) and not job["hard_gates"]
     job["desirability_explanation"] = str(analysis.get("desirability_explanation") or "")
     pace = analysis.get("pace_signals")
     job["pace_signals"] = [str(p) for p in pace] if isinstance(pace, list) else []

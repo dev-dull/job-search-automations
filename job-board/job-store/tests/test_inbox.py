@@ -83,6 +83,13 @@ class InboxTest(unittest.TestCase):
         self.assertIn("Noted", page)
         self.assertIn("strong match", page)
 
+    def test_row_floored_under_the_old_rule_says_so(self):
+        # Scored before #78: floored by soft gates only, regate not yet run.
+        _job(1, fit=90, gated=1, gates=[("role-family", "Platform Engineer")])
+        page = self._page()
+        self.assertIn("older gate rule", page)
+        self.assertNotIn("Floored by", page)
+
     def test_desirability_and_pace_signals_show(self):
         _job(1, desirability=73, pace=["RED: on-call weekly", "GREEN: no-meeting Fridays"])
         page = self._page()

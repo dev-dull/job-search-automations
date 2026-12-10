@@ -92,6 +92,12 @@
               <ul>{% for g in job.hard_gates %}<li><code>{{ g.gate }}</code>{% if g.evidence %} &mdash; &ldquo;{{ g.evidence }}&rdquo;{% endif %}</li>{% endfor %}</ul>
             </div>
           {% endif %}
+          {% if job.floor_unexplained %}
+            <div class="gates gates-hard">
+              <span class="gates-label">Floored</span>
+              <span>under an older gate rule; <code>regate.py</code> re-checks it against the current one.</span>
+            </div>
+          {% endif %}
           {% if job.soft_gates %}
             <div class="gates gates-soft">
               <span class="gates-label" title="Recorded, but these don't lower the rank">Noted</span>
