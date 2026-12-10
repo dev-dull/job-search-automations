@@ -226,10 +226,16 @@ def _gate_views(analysis):
     (hard) and the ones that are only recorded (soft, see ranking.is_soft_gate),
     so the board can say WHY a row ranks where it does."""
     raw = analysis.get("gate_failures") if isinstance(analysis, dict) else None
-    hard = ranking.hard_gate_failures(raw)
-    soft = ([g for g in raw if g not in hard]
-            if isinstance(raw, (list, tuple)) else [])
-    return [_gate_view(g) for g in hard], [_gate_view(g) for g in soft]
+    if not isinstance(raw, (list, tuple)):
+        # Non-list shapes: ranking treats any truthy value as one hard gate.
+        return [_gate_view(g) for g in ranking.hard_gate_failures(raw)], []
+    # One pass, same rule as ranking.hard_gate_failures (linear, so a large
+    # stored list can't make the uncapped GET /jobs slow).
+    hard, soft = [], []
+    for g in raw:
+        name = g.get("gate") if isinstance(g, dict) else g
+        (soft if ranking.is_soft_gate(name) else hard).append(_gate_view(g))
+    return hard, soft
 
 
 def _decorate(job):
