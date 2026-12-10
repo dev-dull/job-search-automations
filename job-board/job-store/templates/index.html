@@ -42,7 +42,7 @@
     {% if not show_all and total_in_view > jobs|length %}
       <div class="page-note">
         Showing the top {{ jobs|length }} of {{ total_in_view }}.
-        <a href="?status={{ filter_status }}&amp;show=all">Show all</a>
+        <a href="{{ url_for('index', status=filter_status, show='all') }}">Show all</a>
       </div>
     {% endif %}
     {% if cleanup_summary %}
