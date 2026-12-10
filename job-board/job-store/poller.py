@@ -194,6 +194,13 @@ def _post_score(backend: str, job: dict, target_name: str) -> tuple[bool, dict |
         return False, f"HTTP {e.code}: {e.read().decode('utf-8', errors='replace')[:200]}"
     except urllib.error.URLError as e:
         return False, f"URL error: {e.reason}"
+    except TimeoutError as e:
+        # A read timeout (response slower than 120s, more likely now that the
+        # scorer may generate up to 16K tokens) is NOT wrapped in URLError and
+        # would otherwise abort the whole run. Count it against this posting
+        # only. The backend still finishes and stores the score, so the next
+        # run's dedupe skips it; the timeout stays below the CronJob deadline.
+        return False, f"timeout after 120s: {e}"
 
 
 def _exit_code(summaries: list[dict]) -> int:

@@ -133,5 +133,24 @@ class DetailFetchFailureTest(unittest.TestCase):
         self.assertNotIn("too short", " ".join(summary["error_detail"]))
 
 
+class ScoreTimeoutTest(unittest.TestCase):
+    """A scoring call that times out reading the response raises a bare
+    TimeoutError (urllib doesn't wrap it in URLError). It must count as a
+    failure for that posting, not abort the rest of the run."""
+
+    def test_timeout_is_a_per_posting_failure(self):
+        jobs = [_gh(1), _gh(2)]
+        with mock.patch.dict(poller.ADAPTERS, {"fake": _fake_adapter(jobs)}), \
+             mock.patch.object(poller.urllib.request, "urlopen",
+                               side_effect=TimeoutError("The read operation timed out")) as up, \
+             mock.patch.object(poller, "_post_json", return_value={}):
+            summary = poller.poll_target(
+                _target(), backend="http://x", seen_keys=set(), dry_run=False,
+                max_new=None, location_allowlist=["United States"],
+                location_denylist=[])
+        self.assertEqual(up.call_count, 2)  # second posting still attempted
+        self.assertIn("timeout", " ".join(summary["error_detail"]))
+
+
 if __name__ == "__main__":
     unittest.main()
