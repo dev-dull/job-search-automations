@@ -188,7 +188,8 @@ class WorkdayFetchDescriptionTest(unittest.TestCase):
                     workday.fetch_description(dict(self.JOB))
         self.assertEqual(workday._detail_failures.get(self.JOB["_host"], 0), 0)
 
-        refused = [err403(b"Access denied") for _ in range(n)]
+        # "S22" appearing elsewhere in a refusal page is not the removal code.
+        refused = [err403(b"<html>Access denied (ref S22)</html>") for _ in range(n)]
         with mock.patch.object(workday, "_http_json", side_effect=refused), \
              mock.patch.object(workday.time, "sleep"):
             for _ in range(n):

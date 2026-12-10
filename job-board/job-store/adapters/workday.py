@@ -311,6 +311,9 @@ def list_jobs(identifier: dict[str, Any]) -> list[dict[str, Any]]:
     return out
 
 
+_ERROR_BODY_MAX = 4096
+
+
 def _posting_removed(e: Exception) -> bool:
     """True when a detail-fetch error means this one posting is gone: 404/410,
     or Workday's 403 with errorCode S22 (see posting_dead()). Any other 403 is
@@ -321,10 +324,16 @@ def _posting_removed(e: Exception) -> bool:
         return True
     if e.code != 403:
         return False
+    # Bounded read: only the small JSON error body matters, and a refusal
+    # page could be large. Require the documented field, not the bytes
+    # anywhere in the body.
     try:
-        return b"S22" in (e.read() or b"")
+        body = json.loads((e.read(_ERROR_BODY_MAX) or b"").decode("utf-8", "replace"))
     except Exception:
         return False
+    finally:
+        e.close()
+    return isinstance(body, dict) and body.get("errorCode") == "S22"
 
 
 def _space_out(host: str) -> None:

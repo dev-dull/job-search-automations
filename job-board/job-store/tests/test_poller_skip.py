@@ -138,6 +138,12 @@ class ScoreTimeoutTest(unittest.TestCase):
     TimeoutError (urllib doesn't wrap it in URLError). It must count as a
     failure for that posting, not abort the rest of the run."""
 
+    def setUp(self):
+        poller._score_timeouts = 0
+
+    def tearDown(self):
+        poller._score_timeouts = 0
+
     def test_timeout_is_a_per_posting_failure(self):
         jobs = [_gh(1), _gh(2)]
         with mock.patch.dict(poller.ADAPTERS, {"fake": _fake_adapter(jobs)}), \
@@ -164,6 +170,21 @@ class ScoreTimeoutTest(unittest.TestCase):
                 max_new=None, location_allowlist=["United States"],
                 location_denylist=[])
         self.assertEqual(up.call_count, 1)
+
+    def test_submissions_stop_after_consecutive_timeouts(self):
+        # Timed-out requests keep running in the backend; stop adding more.
+        jobs = [_gh(i) for i in range(1, 6)]
+        with mock.patch.dict(poller.ADAPTERS, {"fake": _fake_adapter(jobs)}), \
+             mock.patch.object(poller.urllib.request, "urlopen",
+                               side_effect=TimeoutError("timed out")) as up, \
+             mock.patch.object(poller, "_post_json", return_value={}):
+            summary = poller.poll_target(
+                _target(), backend="http://x", seen_keys=set(), dry_run=False,
+                max_new=None, location_allowlist=["United States"],
+                location_denylist=[])
+        self.assertEqual(up.call_count, poller.MAX_CONSECUTIVE_SCORE_TIMEOUTS)
+        self.assertEqual(summary["errors"], 5)
+        self.assertIn("not submitted", " ".join(summary["error_detail"]))
 
 
 if __name__ == "__main__":

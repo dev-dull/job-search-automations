@@ -173,6 +173,14 @@ def _location_allowed(loc: str, allowlist: list[str], denylist: list[str]) -> st
 # _post_score's error prefix for a read timeout; poll_target matches on it to
 # mark the posting seen for the rest of the run.
 SCORE_TIMEOUT_PREFIX = "timeout after 120s"
+# After this many scoring timeouts in a row, stop submitting for the rest of
+# the run. A timed-out request keeps running in the backend, which serves on
+# one gunicorn worker with 4 threads: continuing to submit would pile up
+# abandoned scoring calls until they hold every thread and starve the health
+# probe (issue #50). Before scoring timeouts were caught, the first one ended
+# the run; this keeps the backlog at most this deep.
+MAX_CONSECUTIVE_SCORE_TIMEOUTS = 2
+_score_timeouts = 0  # consecutive, across targets, for this process
 
 
 def _post_score(backend: str, job: dict, target_name: str) -> tuple[bool, dict | str]:
@@ -228,6 +236,7 @@ def _exit_code(summaries: list[dict]) -> int:
 
 
 def poll_target(target: dict, *, backend: str, seen_keys: set[str],
+    global _score_timeouts
                 dry_run: bool, max_new: int | None,
                 location_allowlist: list[str],
                 location_denylist: list[str]) -> dict:
@@ -333,7 +342,18 @@ def poll_target(target: dict, *, backend: str, seen_keys: set[str],
         if dry_run:
             print(f"    dry-run [would POST]    {job['title']}  ({len(job['description'])}c)")
             continue
+        if _score_timeouts >= MAX_CONSECUTIVE_SCORE_TIMEOUTS:
+            summary["errors"] += 1
+            summary["error_detail"].append(
+                f"{job['title']}: not submitted: scoring timed out "
+                f"{_score_timeouts} times in a row this run")
+            print(f"    skip [backend slow]     {job['title']}")
+            continue
         ok, result = _post_score(backend, job, name)
+        if isinstance(result, str) and result.startswith(SCORE_TIMEOUT_PREFIX):
+            _score_timeouts += 1
+        else:
+            _score_timeouts = 0
         if ok:
             summary["scored"] += 1
             seen_keys.add(compute_dedupe_key(job["url"]))
