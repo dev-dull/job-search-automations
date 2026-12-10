@@ -10,6 +10,7 @@ count as seen.
 Run with: python3 -m unittest discover -s tests
 """
 
+import io
 import os
 import sys
 import types
@@ -107,6 +108,125 @@ class SeenKeysFetchTest(unittest.TestCase):
         with mock.patch.object(poller, "_get_json",
                                return_value={"urls": ["https://boards.greenhouse.io/x/jobs/7"]}):
             self.assertEqual(poller._seen_keys("http://x"), {"gh:7"})
+
+
+class DetailFetchFailureTest(unittest.TestCase):
+    """An adapter whose fetch_description raises (Workday, after its retry)
+    must surface the real cause in the run summary, not "description too
+    short to score"."""
+
+    def test_raised_cause_reaches_the_summary(self):
+        job = dict(_gh(1), description="")
+        adapter = _fake_adapter([job])
+        def boom(_job):
+            raise OSError("429 Too Many Requests")
+        adapter.fetch_description = boom
+        with mock.patch.dict(poller.ADAPTERS, {"fake": adapter}), \
+             mock.patch.object(poller, "_post_score") as post, \
+             mock.patch.object(poller, "_post_json", return_value={}):
+            summary = poller.poll_target(
+                _target(), backend="http://x", seen_keys=set(), dry_run=False,
+                max_new=None, location_allowlist=["United States"],
+                location_denylist=[])
+        post.assert_not_called()
+        self.assertEqual(summary["errors"], 1)
+        self.assertIn("429 Too Many Requests", " ".join(summary["error_detail"]))
+        self.assertNotIn("too short", " ".join(summary["error_detail"]))
+
+
+class ScoreTimeoutTest(unittest.TestCase):
+    """A scoring call that times out reading the response raises a bare
+    TimeoutError (urllib doesn't wrap it in URLError). It must count as a
+    failure for that posting, not abort the rest of the run."""
+
+    def setUp(self):
+        poller._score_timeouts = 0
+
+    def tearDown(self):
+        poller._score_timeouts = 0
+
+    def test_timeout_is_a_per_posting_failure(self):
+        jobs = [_gh(1), _gh(2)]
+        with mock.patch.dict(poller.ADAPTERS, {"fake": _fake_adapter(jobs)}), \
+             mock.patch.object(poller.urllib.request, "urlopen",
+                               side_effect=TimeoutError("The read operation timed out")) as up, \
+             mock.patch.object(poller, "_post_json", return_value={}):
+            summary = poller.poll_target(
+                _target(), backend="http://x", seen_keys=set(), dry_run=False,
+                max_new=None, location_allowlist=["United States"],
+                location_denylist=[])
+        self.assertEqual(up.call_count, 2)  # second posting still attempted
+        self.assertIn("timeout", " ".join(summary["error_detail"]))
+
+    def test_timed_out_posting_is_not_resubmitted_in_the_same_run(self):
+        # The same posting listed twice: after a timeout the backend may still
+        # be scoring it, so the second occurrence must be skipped.
+        jobs = [_gh(1), _gh(1)]
+        with mock.patch.dict(poller.ADAPTERS, {"fake": _fake_adapter(jobs)}), \
+             mock.patch.object(poller.urllib.request, "urlopen",
+                               side_effect=TimeoutError("timed out")) as up, \
+             mock.patch.object(poller, "_post_json", return_value={}):
+            poller.poll_target(
+                _target(), backend="http://x", seen_keys=set(), dry_run=False,
+                max_new=None, location_allowlist=["United States"],
+                location_denylist=[])
+        self.assertEqual(up.call_count, 1)
+
+    def test_submissions_stop_after_consecutive_timeouts(self):
+        # Timed-out requests keep running in the backend; stop adding more.
+        jobs = [_gh(i) for i in range(1, 6)]
+        with mock.patch.dict(poller.ADAPTERS, {"fake": _fake_adapter(jobs)}), \
+             mock.patch.object(poller.urllib.request, "urlopen",
+                               side_effect=TimeoutError("timed out")) as up, \
+             mock.patch.object(poller, "_post_json", return_value={}):
+            summary = poller.poll_target(
+                _target(), backend="http://x", seen_keys=set(), dry_run=False,
+                max_new=None, location_allowlist=["United States"],
+                location_denylist=[])
+        self.assertEqual(up.call_count, poller.MAX_SCORE_TIMEOUTS)
+        self.assertEqual(summary["errors"], 5)
+        self.assertIn("not submitted", " ".join(summary["error_detail"]))
+        self.assertEqual(poller._exit_code([summary]), poller.EXIT_SCORING_STOPPED)  # systemic, not per-posting
+
+    def test_a_later_success_does_not_reset_the_bound(self):
+        # timeout, success, timeout -> stop: the first abandoned call may
+        # still be running, so a fast response is not proof of recovery.
+        jobs = [_gh(i) for i in range(1, 6)]
+        responses = iter([TimeoutError("t"), None, TimeoutError("t")])
+
+        def fake_urlopen(req, timeout=None):
+            r = next(responses)
+            if isinstance(r, Exception):
+                raise r
+            return mock.MagicMock(__enter__=lambda s: io.BytesIO(b'{"fit_score": 80}'),
+                                  __exit__=lambda *a: False)
+
+        with mock.patch.dict(poller.ADAPTERS, {"fake": _fake_adapter(jobs)}), \
+             mock.patch.object(poller.urllib.request, "urlopen", side_effect=fake_urlopen) as up, \
+             mock.patch.object(poller, "_post_json", return_value={}):
+            summary = poller.poll_target(
+                _target(), backend="http://x", seen_keys=set(), dry_run=False,
+                max_new=None, location_allowlist=["United States"],
+                location_denylist=[])
+        self.assertEqual(up.call_count, 3)
+        self.assertEqual(summary["scored"], 1)
+        self.assertTrue(summary.get("scoring_stopped"))
+
+    def test_bound_reached_on_the_last_posting_still_exits_nonzero(self):
+        jobs = [_gh(1), _gh(2)]  # both time out; nothing left to skip
+        with mock.patch.dict(poller.ADAPTERS, {"fake": _fake_adapter(jobs)}), \
+             mock.patch.object(poller.urllib.request, "urlopen",
+                               side_effect=TimeoutError("t")), \
+             mock.patch.object(poller, "_post_json", return_value={}):
+            summary = poller.poll_target(
+                _target(), backend="http://x", seen_keys=set(), dry_run=False,
+                max_new=None, location_allowlist=["United States"],
+                location_denylist=[])
+        self.assertFalse(summary.get("scoring_stopped"))
+        self.assertEqual(poller._exit_code([summary]), poller.EXIT_SCORING_STOPPED)
+
+    def test_ordinary_per_posting_errors_still_exit_zero(self):
+        self.assertEqual(poller._exit_code([{"errors": 3}]), 0)
 
 
 if __name__ == "__main__":

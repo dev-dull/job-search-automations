@@ -170,6 +170,25 @@ def _location_allowed(loc: str, allowlist: list[str], denylist: list[str]) -> st
     return None
 
 
+# _post_score's error prefix for a read timeout; poll_target matches on it to
+# mark the posting seen for the rest of the run.
+SCORE_TIMEOUT_PREFIX = "timeout after 120s"
+# After this many scoring timeouts, stop submitting for the rest of the run.
+# A timed-out request keeps running in the backend, which serves on one
+# gunicorn worker with 4 threads: continuing to submit would pile up abandoned
+# scoring calls until they hold every thread and starve the health probe
+# (issue #50). Before scoring timeouts were caught, the first one ended the
+# run. The count is a run TOTAL, never reset: a later fast response doesn't
+# prove the abandoned calls have finished, so only a total bounds them.
+MAX_SCORE_TIMEOUTS = 2
+# Exit code for a run stopped by MAX_SCORE_TIMEOUTS. Distinct from the generic
+# 1 so the CronJob's podFailurePolicy can fail the Job WITHOUT a retry: a
+# replacement pod starts with a fresh count and would resubmit postings the
+# backend may still be scoring from the abandoned calls.
+EXIT_SCORING_STOPPED = 3
+_score_timeouts = 0  # total, across targets, for this process
+
+
 def _post_score(backend: str, job: dict, target_name: str) -> tuple[bool, dict | str]:
     payload = {
         "url": job["url"],
@@ -194,6 +213,20 @@ def _post_score(backend: str, job: dict, target_name: str) -> tuple[bool, dict |
         return False, f"HTTP {e.code}: {e.read().decode('utf-8', errors='replace')[:200]}"
     except urllib.error.URLError as e:
         return False, f"URL error: {e.reason}"
+    except TimeoutError as e:
+        # A read timeout (response slower than 120s, more likely now that the
+        # scorer may generate up to 16K tokens) is NOT wrapped in URLError and
+        # would otherwise abort the whole run. Count it against this posting
+        # only. The backend still finishes and stores the score, so the next
+        # run's dedupe skips it; the timeout stays below the CronJob deadline.
+        return False, f"{SCORE_TIMEOUT_PREFIX}: {e}"
+
+
+def _scoring_stopped(summaries: list[dict]) -> bool:
+    """The run hit MAX_SCORE_TIMEOUTS — including when the last timeout was on
+    the run's final posting, so no later posting was skipped to set the flag."""
+    return (_score_timeouts >= MAX_SCORE_TIMEOUTS
+            or any(s.get("scoring_stopped") for s in summaries))
 
 
 def _exit_code(summaries: list[dict]) -> int:
@@ -207,9 +240,13 @@ def _exit_code(summaries: list[dict]) -> int:
     non-fatal too.
 
     Fail only when every target that has an adapter failed at the adapter level
-    (all ATS unreachable, network down, etc.). A dead backend already fails
+    (all ATS unreachable, network down, etc.), or when scoring was stopped
+    because the backend kept timing out (see MAX_SCORE_TIMEOUTS): that is the
+    scorer being unhealthy, not one bad posting. A dead backend already fails
     earlier, when the initial /companies.json and /jobs/urls reads raise.
     """
+    if _scoring_stopped(summaries):
+        return EXIT_SCORING_STOPPED
     attempted = sum(1 for s in summaries if not s.get("skipped"))
     adapter_failures = sum(1 for s in summaries if s.get("adapter_error"))
     return 1 if attempted and adapter_failures == attempted else 0
@@ -219,6 +256,7 @@ def poll_target(target: dict, *, backend: str, seen_keys: set[str],
                 dry_run: bool, max_new: int | None,
                 location_allowlist: list[str],
                 location_denylist: list[str]) -> dict:
+    global _score_timeouts
     name = target.get("name") or "unnamed"
     platform = target.get("ats_platform")
     adapter = ADAPTERS.get(platform)
@@ -321,13 +359,27 @@ def poll_target(target: dict, *, backend: str, seen_keys: set[str],
         if dry_run:
             print(f"    dry-run [would POST]    {job['title']}  ({len(job['description'])}c)")
             continue
+        if _score_timeouts >= MAX_SCORE_TIMEOUTS:
+            summary["scoring_stopped"] = True
+            summary["errors"] += 1
+            summary["error_detail"].append(
+                f"{job['title']}: not submitted: scoring timed out "
+                f"{_score_timeouts} times this run")
+            print(f"    skip [backend slow]     {job['title']}")
+            continue
         ok, result = _post_score(backend, job, name)
+        if isinstance(result, str) and result.startswith(SCORE_TIMEOUT_PREFIX):
+            _score_timeouts += 1
         if ok:
             summary["scored"] += 1
             seen_keys.add(compute_dedupe_key(job["url"]))
             fs = result.get("fit_score")
             print(f"    scored fit={fs}  {job['title']}")
         else:
+            if isinstance(result, str) and result.startswith(SCORE_TIMEOUT_PREFIX):
+                # The backend may still be scoring it; don't let a duplicate
+                # listing later in this run submit the same posting again.
+                seen_keys.add(compute_dedupe_key(job["url"]))
             summary["errors"] += 1
             summary["error_detail"].append(f"{job['title']}: {result}")
             print(f"    ERROR  {job['title']}: {result}")
@@ -443,9 +495,13 @@ def main(argv: list[str] | None = None) -> int:
 
     code = _exit_code(summaries)
     if code:
-        attempted = sum(1 for s in summaries if not s["skipped"])
-        print(f"\nFAIL: all {attempted} target(s) with an adapter errored "
-              f"(systemic failure).")
+        if _scoring_stopped(summaries):
+            print(f"\nFAIL: scoring stopped after {_score_timeouts} timeouts "
+                  f"this run (backend unhealthy).")
+        else:
+            attempted = sum(1 for s in summaries if not s["skipped"])
+            print(f"\nFAIL: all {attempted} target(s) with an adapter errored "
+                  f"(systemic failure).")
     elif total_errors:
         print("\n(partial errors above are non-fatal; the run succeeded)")
     return code

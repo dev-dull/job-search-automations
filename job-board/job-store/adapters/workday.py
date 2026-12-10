@@ -24,6 +24,7 @@ from __future__ import annotations
 import html
 import json
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -31,6 +32,24 @@ from typing import Any
 
 
 TIMEOUT_SEC = 30
+DETAIL_RETRY_DELAY_SEC = 2  # one retry for transient detail-fetch failures
+# Minimum gap between detail calls to the same Workday host. The poller walks
+# a tenant's new postings back to back, and a burst of detail calls is what
+# got them rejected; spacing them out addresses the cause, the retry only
+# covers what still fails.
+DETAIL_MIN_INTERVAL_SEC = 1.0
+# Permanent failures: the posting is gone or we're refused. Retrying costs a
+# request and the delay for nothing (see posting_dead()).
+_NO_RETRY_STATUS = (403, 404, 410)
+_last_detail_at: dict[str, float] = {}
+# Circuit breaker: after this many postings in a row whose detail fetch failed
+# on one host, stop calling that host for the rest of the process (one poller
+# run). Each failure can cost two full timeouts plus delays, and failed
+# fetches don't count toward the poller's --max-new, so a tenant that keeps
+# failing could otherwise eat the CronJob's whole deadline — and hammering a
+# host that is refusing us is exactly what the politeness rules forbid.
+DETAIL_MAX_CONSECUTIVE_FAILURES = 3
+_detail_failures: dict[str, int] = {}
 PAGE_SIZE = 20
 # Safety cap. Workday tenants can have hundreds of openings; a runaway scrape
 # would slow each poll cycle significantly. Each page is one HTTP call; each
@@ -292,18 +311,84 @@ def list_jobs(identifier: dict[str, Any]) -> list[dict[str, Any]]:
     return out
 
 
+_ERROR_BODY_MAX = 4096
+
+
+def _posting_removed(e: Exception) -> bool:
+    """True when a detail-fetch error means this one posting is gone: 404/410,
+    or Workday's 403 with errorCode S22 (see posting_dead()). Any other 403 is
+    treated as the host refusing us."""
+    if not isinstance(e, urllib.error.HTTPError):
+        return False
+    if e.code in (404, 410):
+        return True
+    if e.code != 403:
+        return False
+    # Bounded read: only the small JSON error body matters, and a refusal
+    # page could be large. Require the documented field, not the bytes
+    # anywhere in the body.
+    try:
+        body = json.loads((e.read(_ERROR_BODY_MAX) or b"").decode("utf-8", "replace"))
+    except Exception:
+        return False
+    finally:
+        e.close()
+    return isinstance(body, dict) and body.get("errorCode") == "S22"
+
+
+def _space_out(host: str) -> None:
+    """Sleep until DETAIL_MIN_INTERVAL_SEC has passed since the last detail
+    call to this host."""
+    last = _last_detail_at.get(host)
+    if last is not None:
+        wait = DETAIL_MIN_INTERVAL_SEC - (time.monotonic() - last)
+        if wait > 0:
+            time.sleep(wait)
+    _last_detail_at[host] = time.monotonic()
+
+
 def fetch_description(job: dict[str, Any]) -> str:
-    """Fetch the JD body for a posting returned by `list_jobs`. Returns
-    empty string on transient failure (the poller skips scoring if the
-    description is too short)."""
+    """Fetch the JD body for a posting returned by `list_jobs`. Returns ""
+    when the posting carries no detail path; raises when the detail call
+    still fails after one retry (or fails permanently), so the poller can
+    report the cause."""
     host = job.get("_host")
     site = job.get("_site")
     ext = job.get("_external_path")
     if not (host and site and ext):
         return ""
-    try:
-        detail = _http_json(_detail_url(host, site, ext), method="GET")
-    except Exception:
-        return ""
+    # Every transient detail-fetch failure (rate limit, timeout, 5xx) used to
+    # be swallowed and returned as "", so the poller reported it as
+    # "description too short to score" and the real cause was lost. Now: one
+    # retry for transient errors, then RAISE. The poller already catches a
+    # fetch_description() exception and records "detail fetch failed for
+    # <title>: <cause>" in its run summary.
+    if _detail_failures.get(host, 0) >= DETAIL_MAX_CONSECUTIVE_FAILURES:
+        raise RuntimeError(
+            f"skipped: {DETAIL_MAX_CONSECUTIVE_FAILURES} detail fetches in a row "
+            f"failed on {host} this run")
+    url = _detail_url(host, site, ext)
+    for attempt in (1, 2):
+        _space_out(host)
+        try:
+            detail = _http_json(url, method="GET")
+            break
+        except Exception as e:
+            permanent = (isinstance(e, urllib.error.HTTPError)
+                         and e.code in _NO_RETRY_STATUS)
+            if attempt == 2 or permanent:
+                # A removed posting is not the host refusing us: don't charge
+                # the breaker for it.
+                if not _posting_removed(e):
+                    _detail_failures[host] = _detail_failures.get(host, 0) + 1
+                raise
+            time.sleep(DETAIL_RETRY_DELAY_SEC)
+    # Reset the breaker only for a well-formed response; a malformed one is a
+    # failure of the host, not a success that should erase counted failures.
+    if not isinstance(detail, dict):
+        _detail_failures[host] = _detail_failures.get(host, 0) + 1
+        raise ValueError(f"unexpected detail response from {host}: "
+                         f"{type(detail).__name__}")
+    _detail_failures[host] = 0
     info = detail.get("jobPostingInfo") or {}
     return _strip_html(info.get("jobDescription") or "")

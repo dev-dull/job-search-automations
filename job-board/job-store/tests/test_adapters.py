@@ -11,6 +11,7 @@ calls and need no credentials.
 import os
 import sys
 import unittest
+import urllib.error
 from unittest import mock
 
 # Make the job-store package root importable when the test is run directly
@@ -94,6 +95,132 @@ class WorkdayPaginationTest(unittest.TestCase):
 
         self.assertEqual(len(jobs), workday.MAX_PAGES * workday.PAGE_SIZE)
         self.assertEqual(m.call_count, workday.MAX_PAGES)
+
+
+
+class WorkdayFetchDescriptionTest(unittest.TestCase):
+    """Detail fetches are spaced out per host; a transient failure is retried
+    once; a persistent or permanent one RAISES so the poller records the real
+    cause instead of "description too short to score"."""
+
+    JOB = {"_host": "acme.wd1.myworkdayjobs.com", "_site": "External",
+           "_external_path": "/job/Remote/Engineer_JR1"}
+    BODY = {"jobPostingInfo": {"jobDescription": "<p>" + "x" * 300 + "</p>"}}
+
+    def setUp(self):
+        workday._last_detail_at.clear()
+        workday._detail_failures.clear()
+
+    def test_transient_failure_is_retried(self):
+        with mock.patch.object(workday, "_http_json",
+                               side_effect=[OSError("429 Too Many Requests"), self.BODY]) as m, \
+             mock.patch.object(workday.time, "sleep") as sleep:
+            desc = workday.fetch_description(dict(self.JOB))
+        self.assertEqual(m.call_count, 2)
+        self.assertIn(mock.call(workday.DETAIL_RETRY_DELAY_SEC), sleep.call_args_list)
+        self.assertGreaterEqual(len(desc), 300)
+
+    def test_persistent_failure_raises_the_cause(self):
+        with mock.patch.object(workday, "_http_json", side_effect=OSError("timed out")) as m, \
+             mock.patch.object(workday.time, "sleep"):
+            with self.assertRaisesRegex(OSError, "timed out"):
+                workday.fetch_description(dict(self.JOB))
+        self.assertEqual(m.call_count, 2)
+
+    def test_permanent_failure_is_not_retried(self):
+        gone = urllib.error.HTTPError("u", 404, "Not Found", None, None)
+        with mock.patch.object(workday, "_http_json", side_effect=gone) as m, \
+             mock.patch.object(workday.time, "sleep") as sleep:
+            with self.assertRaises(urllib.error.HTTPError):
+                workday.fetch_description(dict(self.JOB))
+        self.assertEqual(m.call_count, 1)
+        sleep.assert_not_called()
+
+    def test_success_needs_no_retry(self):
+        with mock.patch.object(workday, "_http_json", return_value=self.BODY) as m, \
+             mock.patch.object(workday.time, "sleep") as sleep:
+            workday.fetch_description(dict(self.JOB))
+        self.assertEqual(m.call_count, 1)
+        sleep.assert_not_called()
+
+    def test_host_is_skipped_after_consecutive_failures(self):
+        n = workday.DETAIL_MAX_CONSECUTIVE_FAILURES
+        with mock.patch.object(workday, "_http_json", side_effect=OSError("timed out")) as m, \
+             mock.patch.object(workday.time, "sleep"):
+            for _ in range(n):
+                with self.assertRaises(OSError):
+                    workday.fetch_description(dict(self.JOB))
+            calls = m.call_count
+            with self.assertRaisesRegex(RuntimeError, "in a row"):
+                workday.fetch_description(dict(self.JOB))
+            self.assertEqual(m.call_count, calls)  # no request once tripped
+            # another host is unaffected
+            other = dict(self.JOB, _host="other.wd5.myworkdayjobs.com")
+            with self.assertRaises(OSError):
+                workday.fetch_description(other)
+
+    def test_success_resets_and_404s_do_not_count(self):
+        gone = urllib.error.HTTPError("u", 404, "Not Found", None, None)
+        n = workday.DETAIL_MAX_CONSECUTIVE_FAILURES
+        effects = [OSError("x"), OSError("x")] * (n - 1) + [self.BODY] + [gone] * (n + 1)
+        with mock.patch.object(workday, "_http_json", side_effect=effects), \
+             mock.patch.object(workday.time, "sleep"):
+            for _ in range(n - 1):
+                with self.assertRaises(OSError):
+                    workday.fetch_description(dict(self.JOB))
+            workday.fetch_description(dict(self.JOB))  # success resets
+            for _ in range(n + 1):  # removed postings never trip the breaker
+                with self.assertRaises(urllib.error.HTTPError):
+                    workday.fetch_description(dict(self.JOB))
+
+    def test_workday_removal_403_does_not_count_but_refusal_does(self):
+        import io
+        n = workday.DETAIL_MAX_CONSECUTIVE_FAILURES
+
+        def err403(body):
+            return urllib.error.HTTPError("u", 403, "Forbidden", None, io.BytesIO(body))
+
+        removed = [err403(b'{"errorCode":"S22"}') for _ in range(n + 1)]
+        with mock.patch.object(workday, "_http_json", side_effect=removed), \
+             mock.patch.object(workday.time, "sleep"):
+            for _ in range(n + 1):
+                with self.assertRaises(urllib.error.HTTPError):
+                    workday.fetch_description(dict(self.JOB))
+        self.assertEqual(workday._detail_failures.get(self.JOB["_host"], 0), 0)
+
+        # "S22" appearing elsewhere in a refusal page is not the removal code.
+        refused = [err403(b"<html>Access denied (ref S22)</html>") for _ in range(n)]
+        with mock.patch.object(workday, "_http_json", side_effect=refused), \
+             mock.patch.object(workday.time, "sleep"):
+            for _ in range(n):
+                with self.assertRaises(urllib.error.HTTPError):
+                    workday.fetch_description(dict(self.JOB))
+            with self.assertRaisesRegex(RuntimeError, "in a row"):
+                workday.fetch_description(dict(self.JOB))
+
+    def test_malformed_response_counts_and_does_not_reset(self):
+        n = workday.DETAIL_MAX_CONSECUTIVE_FAILURES
+        with mock.patch.object(workday, "_http_json",
+                               side_effect=[OSError("x"), OSError("x")] + [["not", "a", "dict"]] * n), \
+             mock.patch.object(workday.time, "sleep"):
+            with self.assertRaises(OSError):
+                workday.fetch_description(dict(self.JOB))
+            for _ in range(n - 1):
+                with self.assertRaises(ValueError):
+                    workday.fetch_description(dict(self.JOB))
+            with self.assertRaisesRegex(RuntimeError, "in a row"):
+                workday.fetch_description(dict(self.JOB))
+
+    def test_back_to_back_calls_to_one_host_are_spaced(self):
+        other = dict(self.JOB, _host="other.wd5.myworkdayjobs.com")
+        with mock.patch.object(workday, "_http_json", return_value=self.BODY), \
+             mock.patch.object(workday.time, "monotonic", return_value=100.0), \
+             mock.patch.object(workday.time, "sleep") as sleep:
+            workday.fetch_description(dict(self.JOB))
+            workday.fetch_description(other)          # different host: no wait
+            sleep.assert_not_called()
+            workday.fetch_description(dict(self.JOB))  # same host, no time passed
+        sleep.assert_called_once_with(workday.DETAIL_MIN_INTERVAL_SEC)
 
 
 if __name__ == "__main__":
