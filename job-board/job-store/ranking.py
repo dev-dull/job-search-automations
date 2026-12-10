@@ -95,16 +95,30 @@ GATED_RANK_FACTOR = 0.05
 # floor. Everything else — level, location, timezone, onsite, travel, and named
 # deal-breakers such as people-management or sales — stays hard.
 #
+# "role-family" is soft ONLY in the sense the scoring prompt defines it: the
+# role sits outside the candidate's stated target titles. A role family the
+# candidate's Deal-breakers explicitly exclude is a different gate — the prompt
+# tells the model to name it "deal-breaker: <family>" — and stays hard. So any
+# name marked as an explicit deal-breaker or exclusion is hard even when it
+# also mentions a soft concept ("deal-breaker: role-family", "excluded role
+# family").
+#
 # Gate names are free text from the model ("role-family", "role_family",
-# "deal-breaker: role-family", "required-qualification", "required_qualification",
-# ...), so match the concept rather than an exact string.
+# "required-qualification", "required_qualification", ...), so match the
+# concept rather than an exact string.
 SOFT_GATE_PATTERN = re.compile(
     r"role[\s_-]*(?:family|type)|required[\s_-]*qualification", re.IGNORECASE)
+EXPLICIT_GATE_PATTERN = re.compile(r"deal[\s_-]*breaker|exclu(?:d|sion)", re.IGNORECASE)
 
 
 def is_soft_gate(gate_name):
     """True when a gate failure of this name should not floor the rank."""
-    return bool(gate_name) and bool(SOFT_GATE_PATTERN.search(str(gate_name)))
+    if not gate_name:
+        return False
+    name = str(gate_name)
+    if EXPLICIT_GATE_PATTERN.search(name):
+        return False
+    return bool(SOFT_GATE_PATTERN.search(name))
 
 
 def hard_gate_failures(gate_failures):

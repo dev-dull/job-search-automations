@@ -125,7 +125,7 @@ class SoftGateTest(unittest.TestCase):
 
     def test_soft_gate_names(self):
         for name in ("role-family", "role_family", "Role Family",
-                     "deal-breaker: role-family", "role-family mismatch",
+                     "role-family mismatch",
                      "role-type", "required-qualification",
                      "required_qualification"):
             self.assertTrue(ranking.is_soft_gate(name), name)
@@ -134,6 +134,15 @@ class SoftGateTest(unittest.TestCase):
         for name in ("location", "onsite", "level", "timezone", "travel",
                      "compensation", "deal-breaker: people-management",
                      "deal-breaker: sales role", "work_authorization", "", None):
+            self.assertFalse(ranking.is_soft_gate(name), name)
+
+    def test_explicit_exclusions_stay_hard(self):
+        # A role family the candidate's Deal-breakers rule out is named
+        # "deal-breaker: <family>" by the prompt; it must floor even when the
+        # name also mentions a soft concept.
+        for name in ("deal-breaker: role-family", "Deal_Breaker: role family",
+                     "dealbreaker: required-qualification",
+                     "excluded role family", "role-family (excluded)"):
             self.assertFalse(ranking.is_soft_gate(name), name)
 
     def test_soft_only_failures_are_not_gated(self):

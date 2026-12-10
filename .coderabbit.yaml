@@ -1,0 +1,96 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+#
+# CodeRabbit review configuration. Runs alongside the Claude review workflow
+# (.github/workflows/claude-review.yaml); the instructions below encode the
+# repo's guardrails so both reviewers check the same things.
+
+language: en-US
+
+tone_instructions: >-
+  Be concise and concrete. Lead with correctness, privacy and cost risks;
+  skip style nits a formatter would catch.
+
+reviews:
+  profile: chill
+  request_changes_workflow: false
+  high_level_summary: true
+  poem: false
+  review_status: true
+  collapse_walkthrough: true
+  sequence_diagrams: false
+  auto_review:
+    enabled: true
+    drafts: false
+    base_branches:
+      - main
+
+  path_instructions:
+    - path: "**"
+      instructions: |
+        This repo is PUBLIC and is a toolkit other people adopt. Flag anything
+        personal or operator-specific in tracked files: resume text, stated job
+        preferences, real company target lists or per-company adjustments,
+        scoring output, deployment hostnames, LAN/IP addresses, usernames, or
+        real employer names used in comments, fixtures or examples. Private
+        content must be referenced by path from an environment variable
+        (RESUME_PATH, PREFERENCES_PATH, GATES_PATH, ...), never committed.
+        Test fixtures and examples should use synthetic names (acme, example).
+        Never suggest automatically applying to jobs; these tools only produce
+        postings, flags and reports for a human to act on.
+
+    - path: "job-board/**/*.py"
+      instructions: |
+        Stdlib only (urllib, not requests); requirements.txt is deliberately
+        tiny, so flag new third-party imports. Comments should explain *why*;
+        much code here looks wrong but is deliberate, so check the surrounding
+        comments before suggesting a "cleanup".
+
+    - path: "job-board/job-store/adapters/**"
+      instructions: |
+        Adapters are pure fetch functions (list_jobs / fetch_description): no
+        database access and no calls to the job-store backend. Flag imports of
+        `db` or HTTP calls to the backend. Scraping must be polite to other
+        people's ATSes: respect robots.txt, rate-limit per host, no per-host
+        parallelism, honest User-Agent, stop on repeated 403s. Flag retry loops
+        that hammer a host or retry permanent failures (403/404).
+
+    - path: "job-board/job-store/**"
+      instructions: |
+        job-store is the single source of truth for scores. Scoring makes one
+        paid Anthropic call per posting, so watch spend: dedupe on
+        urls.compute_dedupe_key (not the raw URL) before scoring, never send
+        `force` in bulk, and flag any path that could re-score known postings.
+        Gate failures must carry quoted evidence; ambiguity is not a failure.
+        Schema migrations must not risk existing data.
+
+    - path: "job-board/overnight/**"
+      instructions: |
+        The overnight agent is a producer: it discovers postings and POSTs them
+        to job-store over HTTP only. It must never touch the SQLite file
+        directly, never compute or write scores, and never add companies to the
+        watch list. It must fetch GET /jobs/urls first and skip known dedupe
+        keys, and cap submissions. RemoteOK is deliberately excluded (its
+        robots.txt disallows the API); flag any attempt to add it back.
+
+    - path: "candidate-agent/**"
+      instructions: |
+        Employer-facing agent that answers questions about a candidate (not the
+        overnight discovery agent). Corpus content must come from a mounted
+        private directory; only synthetic examples belong in corpus-example/.
+        Check access-code handling and that the agent cannot be steered into
+        leaking corpus material outside its intended scope.
+
+    - path: "gemini-*/action.yaml"
+      instructions: |
+        Composite actions called from another repo. Check input handling,
+        quoting in shell steps (injection from PR/JD text), and that secrets
+        are never echoed.
+
+    - path: ".github/workflows/**"
+      instructions: |
+        Check token permissions are minimal, untrusted PR content is never
+        interpolated directly into `run:` scripts, and fork PRs cannot reach
+        secrets.
+
+chat:
+  auto_reply: true

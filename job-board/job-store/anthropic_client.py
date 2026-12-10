@@ -110,7 +110,7 @@ _DESIRABILITY_PROPERTIES: dict[str, Any] = {
             "properties": {
                 "gate": {
                     "type": "string",
-                    "description": "Short gate name: level, location, onsite, timezone, role-family, required-qualification, or similar.",
+                    "description": "Short gate name. Use one of: level, location, onsite, timezone, travel; role-family (the role is outside the candidate's stated target titles or role families, and their Deal-breakers do not explicitly exclude it); required-qualification (the posting requires something the resume lacks); or 'deal-breaker: <short name>' for anything the candidate's Deal-breakers explicitly rule out, including an excluded role family (e.g. 'deal-breaker: people-management').",
                 },
                 "evidence": {
                     "type": "string",
@@ -120,7 +120,7 @@ _DESIRABILITY_PROPERTIES: dict[str, Any] = {
             "required": ["gate", "evidence"],
             "additionalProperties": False,
         },
-        "description": "HARD deal-breakers from the candidate's stated preferences (Deal-breakers and Must-haves) that this posting clearly fails: wrong level band, ineligible location/timezone, onsite requirement, excluded role family, or a required qualification the candidate lacks. Fail a gate ONLY on clear evidence in the posting — quote it. Empty array when nothing clearly fails; ambiguity is not a failure.",
+        "description": "Gates from the candidate's stated preferences (Deal-breakers and Must-haves) that this posting clearly fails: wrong level band, ineligible location/timezone, onsite requirement, a role family the Deal-breakers explicitly exclude (name it 'deal-breaker: <family>'), a role outside the stated target titles ('role-family'), or a required qualification the candidate lacks. Never label an explicitly excluded role family 'role-family'. Fail a gate ONLY on clear evidence in the posting — quote it. Empty array when nothing clearly fails; ambiguity is not a failure.",
     },
     "desirability_explanation": {
         "type": "string",
@@ -224,7 +224,7 @@ def _format_user_message(*, description: str, url: str | None,
             "- desirability_score: a score between 1 and 100 for how well this role matches the kind of work the candidate says they want (see <preferences> in the system context), independent of whether they are qualified for it. Weigh the candidate's sustainable-pace preferences heavily: reduce the score for red-flag intensity signals (e.g. 'fast-paced', 'ship big things every week', on-call as a core duty, hypergrowth burn) and raise it for green-flag structural-rest signals (e.g. minimum/mandatory PTO, profitability, genuinely async/remote-first). Trust STRUCTURAL signals (mandatory PTO, shutdown weeks, profitability, long tenure) far more than aspirational copy — job-description text is marketing. Credit desirability for posting-named preferred/nice-to-have items the resume clearly demonstrates, and weigh any listed compensation range against the candidate's stated compensation expectations.",
             "- desirability_explanation: a brief explanation of desirability_score, no longer than 150 words; note any pace/sustainability factors that moved the score.",
             "- pace_signals: a list of the specific pace/sustainability tells from the posting, each prefixed with 'RED: ' or 'GREEN: ' per the candidate's sustainable-pace preferences; an empty list if none.",
-            "- gate_failures: a list of {gate, evidence} objects for HARD deal-breakers from the candidate's Deal-breakers/Must-haves that this posting clearly fails (wrong level band, ineligible location/timezone, onsite requirement, excluded role family, a required qualification the candidate lacks). Fail a gate ONLY on clear evidence in the posting and quote that evidence; ambiguity is NOT a failure. Empty list when nothing clearly fails.",
+            "- gate_failures: a list of {gate, evidence} objects for gates from the candidate's Deal-breakers/Must-haves that this posting clearly fails (wrong level band, ineligible location/timezone, onsite requirement, a role family the Deal-breakers explicitly exclude, a role outside the stated target titles, a required qualification the candidate lacks). Name anything the Deal-breakers explicitly rule out 'deal-breaker: <short name>' (e.g. 'deal-breaker: people-management'); use 'role-family' ONLY for a role outside the stated target titles that the Deal-breakers do not exclude. Fail a gate ONLY on clear evidence in the posting and quote that evidence; ambiguity is NOT a failure. Empty list when nothing clearly fails.",
         ]
     instruction = "\n".join([
         "Compare the resume and job description with the goal of helping the candidate tailor their resume for the position.",

@@ -13,8 +13,10 @@ locally with ranking.is_gated(). For each row whose verdict changes it updates
 `gated` and recomputes `rank_score` the same way /admin/rerank does.
 
 Idempotent: a row is written only when its verdict differs, so re-running it is
-a no-op. Rows are streamed rather than loaded at once, so it is safe to run
-inside the backend's memory-limited container.
+a no-op. `gated` and `rank_score` are written together in one transaction, so a
+crash leaves either the old row or the new one. The scan streams rows and only
+the changed ones are re-read, so it is safe to run inside the backend's
+memory-limited container.
 
 Usage:
     python3 regate.py --dry-run          # report what would change, no writes
@@ -56,6 +58,23 @@ def _changed_rows():
         conn.close()
 
 
+# SQLite's bound-parameter limit is 999 on older builds; stay well under it.
+_ID_CHUNK = 500
+
+
+def _rows_by_id(ids):
+    """The rank inputs for just these rows (not every scored row)."""
+    rows = []
+    with db.cursor() as conn:
+        for i in range(0, len(ids), _ID_CHUNK):
+            chunk = ids[i:i + _ID_CHUNK]
+            rows += [dict(r) for r in conn.execute(
+                "SELECT id, company, fit_score, desirability_score, posted_at, "
+                "discovered_at, ats_platform FROM jobs WHERE id IN (%s)"
+                % ",".join("?" * len(chunk)), chunk)]
+    return rows
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -76,25 +95,31 @@ def main(argv=None) -> int:
     if args.dry_run or not changes:
         return 0
 
-    with db.cursor() as conn:
-        conn.executemany("UPDATE jobs SET gated = ? WHERE id = ?",
-                         [(new, job_id) for job_id, _, new in changes])
-
-    changed_ids = {job_id for job_id, _, _ in changes}
-    reranked = 0
-    for job in db.all_jobs_for_rerank():
-        if job["id"] not in changed_ids:
-            continue
+    # Compute every new rank first (reads only), then write `gated` and
+    # `rank_score` together in one transaction. Writing them in two steps let
+    # a crash in between leave rows ungated but still floored, and a re-run
+    # would skip them (their verdict no longer changes).
+    new_gated = {job_id: new for job_id, _, new in changes}
+    platform_cache = {}  # same per-platform cache as /admin/rerank
+    updates = []
+    for job in _rows_by_id(list(new_gated)):
+        ats = job["ats_platform"]
+        if ats not in platform_cache:
+            platform_cache[ats] = db.get_platform_stats(ats)
+        gated = new_gated[job["id"]]
         rank = ranking.compute_rank_score(
-            job["fit_score"], job["posted_at"],
-            db.get_platform_stats(job["ats_platform"]),
+            job["fit_score"], job["posted_at"], platform_cache[ats],
             discovered_at=job.get("discovered_at"),
             desirability_score=job.get("desirability_score"),
-            gated=bool(job.get("gated")),
+            gated=bool(gated),
             company=job.get("company"),
         )
-        db.update_rank_score(job["id"], rank)
-        reranked += 1
+        updates.append((gated, rank, job["id"]))
+
+    with db.cursor() as conn:
+        conn.executemany(
+            "UPDATE jobs SET gated = ?, rank_score = ? WHERE id = ?", updates)
+    reranked = len(updates)
     print(f"updated gated + rank_score on {reranked} row(s)")
     return 0
 

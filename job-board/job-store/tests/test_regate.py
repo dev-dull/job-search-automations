@@ -45,6 +45,7 @@ class RegateTest(unittest.TestCase):
         self.soft = _job(1, ["role-family", "required-qualification"])
         self.hard = _job(2, ["role-family", "location"])
         self.clean = _job(3, [], gated=0)
+        self.excluded = _job(4, ["deal-breaker: role-family"])
 
     def test_soft_only_row_is_ungated_and_reranked(self):
         _run()
@@ -56,6 +57,10 @@ class RegateTest(unittest.TestCase):
     def test_hard_failure_keeps_the_floor(self):
         _run()
         self.assertEqual(db.get_job(self.hard)["gated"], 1)
+
+    def test_explicit_exclusion_keeps_the_floor(self):
+        _run()
+        self.assertEqual(db.get_job(self.excluded)["gated"], 1)
 
     def test_dry_run_writes_nothing(self):
         rc, out = _run("--dry-run")
