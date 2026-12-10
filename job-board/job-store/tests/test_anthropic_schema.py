@@ -73,6 +73,17 @@ class DesirabilitySchemaTest(unittest.TestCase):
         self.assertEqual(item["type"], "object")
         self.assertEqual(sorted(item["required"]), ["evidence", "gate"])
 
+    def test_explicit_exclusions_are_named_as_deal_breakers(self):
+        # ranking.is_soft_gate treats "role-family" as soft and anything named
+        # "deal-breaker: ..." as hard; the prompt must tell the model which is
+        # which, in both the schema and the instruction text.
+        s = ac._schema_with_desirability()
+        for text in (s["properties"]["gate_failures"]["description"],
+                     s["properties"]["gate_failures"]["items"]["properties"]["gate"]["description"],
+                     _prompt(True)):
+            self.assertIn("deal-breaker: <", text)
+        self.assertNotIn("HARD deal-breakers", _prompt(True))
+
 
 if __name__ == "__main__":
     unittest.main()

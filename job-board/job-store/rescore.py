@@ -69,7 +69,7 @@ def main(argv=None) -> int:
             continue
         fit = analysis.get("candidate_score")
         des = analysis.get("desirability_score")
-        gated = bool(analysis.get("gate_failures"))
+        gated = ranking.is_gated(analysis)
         # url-keyed upsert; None fields are COALESCE'd (kept) so we only touch
         # the scored fields.
         db.upsert_job(url=r["url"], company=None, title=None, description=None,

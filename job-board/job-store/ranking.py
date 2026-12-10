@@ -11,6 +11,7 @@ a much better-fit fresh one, which is why rank drifted away from fit.)
 """
 
 import os
+import re
 from datetime import date
 
 
@@ -77,6 +78,68 @@ _adjustments_cache = {"path": None, "mtime": None, "table": {}}
 # factor, ~0-5) so gated rows cluster at the bottom of the board where a
 # mis-fired gate is easy to spot and review — floored, never hidden.
 GATED_RANK_FACTOR = 0.05
+
+# Soft gates: failures that are RECORDED (and kept in analysis_json for the
+# board to explain) but do NOT floor the rank.
+#
+# role-family and required-qualification together can floor nearly every
+# scored posting, including in-field roles the candidate wants: the scorer
+# reads "excluded role family" as anything outside the stated target titles,
+# and "a required qualification the candidate lacks" fires on almost any
+# posting with a long requirements list. Neither is a true disqualification
+# the way location, onsite or level are.
+#
+# They don't need a penalty of their own: a soft-gated posting's desirability
+# score already carries the preference mismatch (it scores far below ungated
+# postings), so the ordinary fit/desirability blend ranks it low without the
+# floor. Everything else — level, location, timezone, onsite, travel, and named
+# deal-breakers such as people-management or sales — stays hard.
+#
+# "role-family" is soft ONLY in the sense the scoring prompt defines it: the
+# role sits outside the candidate's stated target titles. A role family the
+# candidate's Deal-breakers explicitly exclude is a different gate — the prompt
+# tells the model to name it "deal-breaker: <family>" — and stays hard. So any
+# name marked as an explicit deal-breaker or exclusion is hard even when it
+# also mentions a soft concept ("deal-breaker: role-family", "excluded role
+# family").
+#
+# Gate names are free text from the model ("role-family", "role_family",
+# "required-qualification", "required_qualification", ...), so match the
+# concept rather than an exact string.
+SOFT_GATE_PATTERN = re.compile(
+    r"role[\s_-]*(?:family|type)|required[\s_-]*qualification", re.IGNORECASE)
+EXPLICIT_GATE_PATTERN = re.compile(r"deal[\s_-]*breaker|exclu(?:d|sion)", re.IGNORECASE)
+
+
+def is_soft_gate(gate_name):
+    """True when a gate failure of this name should not floor the rank."""
+    if not gate_name:
+        return False
+    name = str(gate_name)
+    if EXPLICIT_GATE_PATTERN.search(name):
+        return False
+    return bool(SOFT_GATE_PATTERN.search(name))
+
+
+def hard_gate_failures(gate_failures):
+    """The subset of gate failures that floor the rank.
+
+    Anything other than a list (a pre-scored POST is not held to the scoring
+    schema) can't be classified, so it keeps the original rule — any truthy
+    value floors — rather than raising mid-request or mid-regate."""
+    if not gate_failures:
+        return []
+    if not isinstance(gate_failures, (list, tuple)):
+        return [gate_failures]
+    return [g for g in gate_failures
+            if not is_soft_gate(g.get("gate") if isinstance(g, dict) else g)]
+
+
+def is_gated(analysis):
+    """Gate verdict for a scored analysis: floored only by a HARD failure."""
+    if not isinstance(analysis, dict):
+        return False
+    return bool(hard_gate_failures(analysis.get("gate_failures")))
 
 
 def _load_company_adjustments():
@@ -157,6 +220,13 @@ def platform_factor(platform_callbacks, platform_applied, global_callback_rate):
     return max(PLATFORM_FACTOR_MIN, min(PLATFORM_FACTOR_MAX, raw))
 
 
+def _number(value):
+    """value if it is a real number (not a bool), else None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return value
+
+
 def compute_rank_score(fit_score, posted_at, platform_stats, discovered_at=None,
                        desirability_score=None, gated=False, company=None):
     """
@@ -174,6 +244,11 @@ def compute_rank_score(fit_score, posted_at, platform_stats, discovered_at=None,
     `company` enables the COMPANY_ADJUSTMENTS_PATH nudge. Result is clamped to
     0-100 so the platform factor can never push a rank above scale.
     """
+    # A pre-scored POST isn't held to the scoring schema, so a stored score can
+    # be non-numeric. Treat it as missing rather than raising: this runs for
+    # every open row on each inbox load, so one bad row would break the page.
+    fit_score = _number(fit_score)
+    desirability_score = _number(desirability_score)
     if fit_score is None:
         return None
     if gated:
