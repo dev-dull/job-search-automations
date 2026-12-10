@@ -62,14 +62,15 @@ def _changed_rows():
                 analysis = json.loads(row["analysis_json"])
             except (TypeError, ValueError):
                 continue
-            if "gate_failures" not in analysis:
+            if not isinstance(analysis, dict) or "gate_failures" not in analysis:
                 continue  # scored before #72; nothing stored to re-derive from
             new = 1 if ranking.is_gated(analysis) else 0
             old = 1 if row["gated"] else 0
             if new != old:
+                raw = analysis.get("gate_failures") or []
                 gates = ", ".join(
                     str(g.get("gate") if isinstance(g, dict) else g)
-                    for g in analysis.get("gate_failures") or [])
+                    for g in (raw if isinstance(raw, (list, tuple)) else [raw]))
                 label = (f"{row['company'] or '?'} - {row['title'] or '?'} "
                          f"[{gates}]")
                 yield row["id"], old, new, label, _digest(row["analysis_json"])

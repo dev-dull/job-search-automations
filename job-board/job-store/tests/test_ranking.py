@@ -160,6 +160,16 @@ class SoftGateTest(unittest.TestCase):
                           ranking.hard_gate_failures(analysis["gate_failures"])],
                          ["onsite"])
 
+    def test_malformed_gate_failures_keep_the_old_rule(self):
+        # Pre-scored POSTs aren't held to the schema: a truthy non-list
+        # floors (as before #78) and nothing raises.
+        self.assertTrue(ranking.is_gated({"gate_failures": 1}))
+        self.assertTrue(ranking.is_gated({"gate_failures": "location"}))
+        self.assertTrue(ranking.is_gated({"gate_failures": {"gate": "x"}}))
+        self.assertFalse(ranking.is_gated({"gate_failures": 0}))
+        self.assertFalse(ranking.is_gated(["not", "a", "dict"]))
+        self.assertTrue(ranking.is_gated({"gate_failures": [None, 3]}))
+
     def test_no_failures_or_no_analysis_is_ungated(self):
         self.assertFalse(ranking.is_gated({"gate_failures": []}))
         self.assertFalse(ranking.is_gated({}))

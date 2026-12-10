@@ -122,14 +122,24 @@ def is_soft_gate(gate_name):
 
 
 def hard_gate_failures(gate_failures):
-    """The subset of gate failures that floor the rank."""
-    return [g for g in (gate_failures or [])
-            if not is_soft_gate((g or {}).get("gate") if isinstance(g, dict) else g)]
+    """The subset of gate failures that floor the rank.
+
+    Anything other than a list (a pre-scored POST is not held to the scoring
+    schema) can't be classified, so it keeps the original rule — any truthy
+    value floors — rather than raising mid-request or mid-regate."""
+    if not gate_failures:
+        return []
+    if not isinstance(gate_failures, (list, tuple)):
+        return [gate_failures]
+    return [g for g in gate_failures
+            if not is_soft_gate(g.get("gate") if isinstance(g, dict) else g)]
 
 
 def is_gated(analysis):
     """Gate verdict for a scored analysis: floored only by a HARD failure."""
-    return bool(hard_gate_failures((analysis or {}).get("gate_failures")))
+    if not isinstance(analysis, dict):
+        return False
+    return bool(hard_gate_failures(analysis.get("gate_failures")))
 
 
 def _load_company_adjustments():

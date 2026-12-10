@@ -118,6 +118,17 @@ class RegateTest(unittest.TestCase):
             gated=False, company=row["company"])
         self.assertAlmostEqual(row["rank_score"], fresh, places=3)
 
+    def test_malformed_rows_do_not_abort_the_run(self):
+        bad = _job(5, [])
+        with db.cursor() as conn:
+            conn.execute("UPDATE jobs SET analysis_json = ?, gated = 0 WHERE id = ?",
+                         (json.dumps({"gate_failures": 1}), bad))
+            conn.execute("UPDATE jobs SET analysis_json = '[1, 2]' WHERE id = ?",
+                         (self.clean,))
+        _, out = _run("--list")
+        self.assertEqual(db.get_job(self.soft)["gated"], 0)  # valid rows still applied
+        self.assertEqual(db.get_job(bad)["gated"], 1)        # old rule: truthy floors
+
     def test_dry_run_writes_nothing(self):
         rc, out = _run("--dry-run")
         self.assertEqual(rc, 0)
