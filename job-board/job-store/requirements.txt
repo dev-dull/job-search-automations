@@ -1,3 +1,5 @@
 flask>=3.0
-anthropic>=0.40
+# <1.0: SDK 2.x sends API version 2026-10-21, which rejects the scorer's
+# temperature=0. Unpin via #83 once #82 lands.
+anthropic>=0.40,<1.0
 gunicorn>=22.0
