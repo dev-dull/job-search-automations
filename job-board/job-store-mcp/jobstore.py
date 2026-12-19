@@ -12,8 +12,10 @@ Two rules the job-store's history makes necessary:
 - Refuse to write to a job-store older than the API this server needs. An
   older one ignores `expected_url` and replaces every outcome field instead
   of patching, so a write could land on the wrong posting or wipe recorded
-  outcome fields. Before the first write, the client checks that
-  `/jobs/seen` exists (added in the same release as those guarantees).
+  outcome fields. Before every write, the client checks that `/jobs/seen`
+  exists (added in the same release as those guarantees). Every write, not
+  just the first: a job-store rolled back while this server runs must not
+  receive one.
 """
 
 from __future__ import annotations
@@ -47,12 +49,9 @@ class JobStoreClient:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self._opener = urllib.request.build_opener(_NoRedirect)
-        self._api_checked = False
 
     def _require_write_api(self):
         """Raise unless the job-store has the write guarantees (#96)."""
-        if self._api_checked:
-            return
         try:
             self._request("GET", "/jobs/seen", params={"url": "https://example.com/"})
         except JobStoreError as err:
@@ -60,7 +59,6 @@ class JobStoreClient:
                 "job-store is too old for writes from this server (no "
                 "/jobs/seen, so no expected_url check or outcome patching); "
                 f"upgrade the job-store image. ({err})") from None
-        self._api_checked = True
 
     # -- plumbing --------------------------------------------------------------
 

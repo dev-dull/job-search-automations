@@ -79,7 +79,6 @@ class JobStoreClientTest(unittest.TestCase):
     def setUp(self):
         Stub.requests.clear()
         Stub.old_store = False
-        self.client._api_checked = False
 
     def test_list_jobs_sends_filters_and_accept(self):
         self.assertEqual(self.client.list_jobs(status="open", gated=False, since="24h", limit=5),
@@ -99,8 +98,11 @@ class JobStoreClientTest(unittest.TestCase):
                          ["/jobs/seen?url=https%3A%2F%2Fexample.com%2F", "/jobs/1/dismiss"])
         self.assertEqual(urllib.parse.parse_qs(Stub.requests[1][3]),
                          {"expected_url": ["https://x/jobs/1"]})
-        self.client.dismiss(1, "https://x/jobs/1")   # the check is cached
-        self.assertEqual(len(Stub.requests), 3)
+        # checked again before every write, in case the job-store was rolled back
+        Stub.old_store = True
+        with self.assertRaises(JobStoreError):
+            self.client.dismiss(1, "https://x/jobs/1")
+        self.assertEqual(sum(r[0] == "POST" for r in Stub.requests), 1)
 
     def test_old_job_store_gets_no_writes(self):
         Stub.old_store = True

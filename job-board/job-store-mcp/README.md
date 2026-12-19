@@ -30,8 +30,10 @@ Every write takes the posting's `url` as well as its id. The job-store refuses
 the write (409) if the id now names a different posting, since SQLite can reuse
 a deleted row's id. Outcome updates are applied by the job-store as a single
 patch, so two updates to different fields can't erase each other. Writes need
-a job-store from the same release or later; against an older one the server
-refuses to write rather than lose those guarantees.
+a job-store from the same release or later. The server checks for that before
+every write and refuses rather than lose those guarantees. While the MCP server
+is enabled, **don't roll the job-store back** below that release: a rollback
+that lands between the check and the write would get a full-replace write.
 
 Deliberately absent: paid scoring, adding or editing companies, the
 `/admin/*` routes, and anything that applies to a job.
