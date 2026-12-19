@@ -771,14 +771,13 @@ def record_outcome(job_id):
         return _done(job_id, status)
 
     # The inbox form sends every field it shows, so it replaces the outcome.
-    # It doesn't show callback_at (API clients can set it), so keep the
-    # recorded date unless the form actually sent one.
+    # It doesn't show callback_at (API clients can set it), so the write
+    # leaves the recorded date alone unless the form actually sent one.
     rejected = bool(request.form.get("rejected"))
     if "callback_at" in request.form:
         callback_at = request.form.get("callback_at") or None
     else:
-        current = db.get_job(job_id)
-        callback_at = current["callback_at"] if current else None
+        callback_at = db.KEEP
     db.upsert_outcome(
         job_id,
         referral=bool(request.form.get("referral")),
@@ -894,9 +893,12 @@ def cleanup_stale():
                 except Exception:
                     pass
 
-    to_delete = set(age_stale_ids) | set(dead_ids)
-    # Re-checked at delete time: the sweep above can take a while.
-    deleted = db.delete_cleanup_candidates(list(to_delete))
+    # Delete the swept rows themselves (id + url + discovered_at), re-checking
+    # eligibility at delete time: the sweep above can take a while, and an id
+    # can be reused for a new posting in the meantime.
+    by_id = {r["id"]: r for r in candidates}
+    to_delete = [by_id[i] for i in set(age_stale_ids) | set(dead_ids)]
+    deleted = db.delete_cleanup_candidates(to_delete)
 
     return redirect(url_for(
         "index",
