@@ -20,6 +20,7 @@ Two rules the job-store's history makes necessary:
 
 from __future__ import annotations
 
+import http.client
 import json
 import urllib.error
 import urllib.parse
@@ -86,7 +87,16 @@ class JobStoreClient:
                         "it may predate the API this server needs",
                         status=err.code) from None
                 raise JobStoreError(_error_message(err), status=err.code) from None
-        except (urllib.error.URLError, TimeoutError, OSError) as err:
+        except (urllib.error.URLError, TimeoutError, OSError,
+                http.client.HTTPException) as err:
+            # HTTPException covers a response cut short (IncompleteRead) or
+            # malformed. For a POST the write may already have committed, so
+            # say so rather than invite a blind retry.
+            if method == "POST":
+                raise JobStoreError(
+                    f"no complete answer from the job-store ({type(err).__name__}); "
+                    "the write may or may not have happened: check with get_job "
+                    "before retrying") from None
             raise JobStoreError(f"job-store unreachable: {err}") from None
         try:
             return json.loads(body) if body else {}

@@ -38,7 +38,9 @@ READ = ToolAnnotations(read_only_hint=True, destructive_hint=False,
 WRITE = ToolAnnotations(read_only_hint=False, destructive_hint=True,
                         idempotent_hint=False, open_world_hint=False)
 
-URL_FIELD = Field(description=(
+# pattern: at least one non-space character. A blank expected_url would make
+# the job-store skip its identity check, so blank is refused before any write.
+URL_FIELD = Field(pattern=r"\S", description=(
     "the posting's URL, as returned by search_inbox or get_job. The job-store "
     "refuses the write if job_id now names a different posting (ids can be "
     "reused after a posting is deleted)"))

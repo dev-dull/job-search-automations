@@ -138,8 +138,11 @@ class ServerTest(unittest.TestCase):
     def test_write_tools_require_the_url(self):
         from mcp.server.mcpserver.exceptions import ToolError
         for name in WRITES:
-            with self.assertRaises(ToolError, msg=name):
-                asyncio.run(self.srv.call_tool(name, {"job_id": 1, "offer": True}))
+            for args in ({"job_id": 1, "offer": True},
+                         {"job_id": 1, "url": "", "offer": True},
+                         {"job_id": 1, "url": "   ", "offer": True}):
+                with self.assertRaises(ToolError, msg=f"{name} {args}"):
+                    asyncio.run(self.srv.call_tool(name, args))
         self.assertEqual(self.client.calls, [])
 
     def test_job_store_errors_become_tool_errors(self):

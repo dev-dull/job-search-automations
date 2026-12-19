@@ -265,12 +265,24 @@ mcp:
   ingress:
     enabled: true
     className: nginx
+    annotations:
+      cert-manager.io/cluster-issuer: letsencrypt-prod
+      nginx.ingress.kubernetes.io/ssl-redirect: "true"
     hosts:
       - host: job-store-mcp.internal.example.com
         paths:
           - path: /mcp
             pathType: Prefix
+    tls:
+      - secretName: job-store-mcp-tls
+        hosts:
+          - job-store-mcp.internal.example.com
 ```
+
+**Serve it over HTTPS only.** Clients send the bearer token on every request,
+so plain HTTP exposes it to anyone on the path. Either configure `tls` as above
+(see [Ingress + TLS](#ingress--tls)) or terminate TLS in front of the ingress,
+and give clients an `https://` URL.
 
 ```bash
 helm upgrade job-store ./helm -n job-board --reuse-values \
@@ -280,12 +292,20 @@ helm upgrade job-store ./helm -n job-board --reuse-values \
 **Rotating the token.** With `mcp.token`, `helm upgrade` with the new value
 rolls the pod. With `mcp.existingSecret`, the chart can't see the Secret's
 contents, so after updating it restart the Deployment yourself, or the old
-token keeps working until the pod restarts:
+token keeps working until the pod restarts. The Deployment is named
+`<release fullname>-mcp`; look it up rather than guess:
 
 ```bash
-kubectl -n job-board rollout restart deployment/job-store-mcp
-kubectl -n job-board rollout status deployment/job-store-mcp
+kubectl -n job-board get deploy -l app.kubernetes.io/component=mcp
+kubectl -n job-board rollout restart deployment/<name from above>
+kubectl -n job-board rollout status deployment/<name from above>
 ```
+
+**`helm rollback` brings old tokens back.** A token set through `mcp.token` is
+stored in the release history, so rolling back to an earlier revision restores
+that revision's token, revoked or not. If you need revocation to survive
+rollbacks, keep the token in a Secret you manage (`mcp.existingSecret`), which
+`helm rollback` doesn't touch.
 
 | Key | Default | Notes |
 |---|---|---|
