@@ -376,6 +376,32 @@ def ensure_outcome(job_id):
             "ON CONFLICT(job_id) DO NOTHING", (job_id,))
 
 
+OUTCOME_FLAGS = ("referral", "callback", "ghosted", "rejected", "offer")
+OUTCOME_FIELDS = OUTCOME_FLAGS + ("callback_at", "notes")
+
+
+def patch_outcome(job_id, fields):
+    """Set only the given outcome fields, in one statement, leaving the rest
+    as recorded. Unlike upsert_outcome (the inbox form, which sends every
+    field), two concurrent patches touching different fields can't erase
+    each other. A rejection also closes the job, in the same transaction."""
+    cols = [c for c in OUTCOME_FIELDS if c in fields]
+    if not cols:
+        return
+    values = [int(bool(fields[c])) if c in OUTCOME_FLAGS else fields[c] for c in cols]
+    names = ", ".join(cols)
+    marks = ", ".join("?" for _ in cols)
+    updates = ", ".join(f"{c} = excluded.{c}" for c in cols)
+    with cursor() as conn:
+        conn.execute(
+            f"INSERT INTO outcomes (job_id, {names}, updated_at) "
+            f"VALUES (?, {marks}, CURRENT_TIMESTAMP) "
+            f"ON CONFLICT(job_id) DO UPDATE SET {updates}, updated_at = CURRENT_TIMESTAMP",
+            [job_id, *values])
+        if fields.get("rejected"):
+            conn.execute("UPDATE jobs SET status = 'closed' WHERE id = ?", (job_id,))
+
+
 def upsert_outcome(job_id, *, referral=False, callback=False, callback_at=None,
                    ghosted=False, rejected=False, offer=False, notes=""):
     with cursor() as conn:

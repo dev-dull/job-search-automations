@@ -168,6 +168,47 @@ class JobsApiTest(unittest.TestCase):
         self.assertEqual(resp.get_json()["status"], "closed")
         self.assertEqual(self.client.post("/jobs/9999/outcome", headers=JSON).status_code, 404)
 
+    def test_outcome_json_patches_only_the_fields_sent(self):
+        jid = _job(1)
+        self.client.post(f"/jobs/{jid}/outcome", headers=JSON,
+                         data={"referral": "1", "notes": "met at a meetup"})
+        self.client.post(f"/jobs/{jid}/outcome", headers=JSON, data={"callback": "1"})
+        row = self.client.get(f"/jobs/{jid}").get_json()
+        self.assertEqual((row["referral"], row["callback"], row["notes"]),
+                         (1, 1, "met at a meetup"))
+        self.client.post(f"/jobs/{jid}/outcome", headers=JSON, data={"referral": "0"})
+        row = self.client.get(f"/jobs/{jid}").get_json()
+        self.assertEqual((row["referral"], row["callback"]), (0, 1))
+
+    def test_outcome_json_validates(self):
+        jid = _job(1)
+        self.assertEqual(self.client.post(f"/jobs/{jid}/outcome", headers=JSON,
+                                          data={"offer": "maybe"}).status_code, 400)
+        self.assertEqual(self.client.post(f"/jobs/{jid}/outcome", headers=JSON,
+                                          data={}).status_code, 400)
+
+    def test_browser_outcome_form_still_replaces_everything(self):
+        jid = _job(1)
+        self.client.post(f"/jobs/{jid}/outcome", headers=JSON, data={"referral": "1"})
+        self.client.post(f"/jobs/{jid}/outcome", headers=BROWSER, data={"callback": "on"})
+        row = self.client.get(f"/jobs/{jid}").get_json()
+        self.assertEqual((row["referral"], row["callback"]), (0, 1))
+
+    def test_expected_url_guards_every_write(self):
+        jid = _job(1)
+        other = "https://boards.greenhouse.io/acme/jobs/2"
+        mine = "https://boards.greenhouse.io/acme/jobs/1?utm_source=agent"
+        for path, data in (("dismiss", {}), ("apply", {}), ("outcome", {"offer": "1"})):
+            resp = self.client.post(f"/jobs/{jid}/{path}", headers=JSON,
+                                    data={**data, "expected_url": other})
+            self.assertEqual(resp.status_code, 409, path)
+            self.assertIn("url", resp.get_json())
+        row = self.client.get(f"/jobs/{jid}").get_json()
+        self.assertEqual((row["status"], row["offer"]), ("discovered", None))
+        resp = self.client.post(f"/jobs/{jid}/dismiss", headers=JSON,
+                                data={"expected_url": mine})
+        self.assertEqual(resp.get_json(), {"id": jid, "status": "closed"})
+
     def test_apply_json_and_second_apply_keeps_outcome(self):
         jid = _job(1)
         resp = self.client.post(f"/jobs/{jid}/apply", headers=JSON)
