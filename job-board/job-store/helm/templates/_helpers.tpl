@@ -84,7 +84,12 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- define "job-store.mcp.allowedHosts" -}}
 {{- $name := include "job-store.mcp.fullname" . -}}
 {{- $ns := .Release.Namespace -}}
-{{- $hosts := list (printf "%s:*" $name) (printf "%s.%s:*" $name $ns) (printf "%s.%s.svc:*" $name $ns) (printf "%s.%s.svc.cluster.local:*" $name $ns) -}}
+{{- $hosts := list -}}
+{{- range (list $name (printf "%s.%s" $name $ns) (printf "%s.%s.svc" $name $ns) (printf "%s.%s.svc.cluster.local" $name $ns)) -}}
+{{- /* Bare too: a client on port 80 sends Host without a port. */ -}}
+{{- $hosts = append $hosts . -}}
+{{- $hosts = append $hosts (printf "%s:*" .) -}}
+{{- end -}}
 {{- if .Values.mcp.ingress.enabled -}}
 {{- range .Values.mcp.ingress.hosts -}}
 {{- $hosts = append $hosts .host -}}
@@ -95,4 +100,18 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- $hosts = append $hosts . -}}
 {{- end -}}
 {{- join "," $hosts -}}
+{{- end -}}
+
+{{/* Fail the render if a long nameOverride/fullnameOverride makes the MCP
+     names collide with the job-store's after truncation: identical selectors
+     would let each Service route to the other's pods, sending inbox traffic
+     to the MCP server or MCP traffic to the unauthenticated job-store. */}}
+{{- define "job-store.mcp.validate" -}}
+{{- if eq (include "job-store.mcp.fullname" .) (include "job-store.fullname" .) -}}
+{{- fail "mcp: the MCP resource name equals the job-store's after truncation; shorten fullnameOverride/nameOverride" -}}
+{{- end -}}
+{{- $mcpName := get (include "job-store.mcp.selectorLabels" . | fromYaml) "app.kubernetes.io/name" -}}
+{{- if eq $mcpName (include "job-store.name" .) -}}
+{{- fail "mcp: the MCP app name equals the job-store's after truncation; shorten nameOverride" -}}
+{{- end -}}
 {{- end -}}

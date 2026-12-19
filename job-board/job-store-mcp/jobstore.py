@@ -7,10 +7,13 @@ Stdlib `urllib`, blocking; server.py runs calls in a worker thread.
 Two rules the job-store's history makes necessary:
 - Always send `Accept: application/json`. The write routes answer JSON to API
   callers and redirect only browsers.
-- Never follow a redirect. An older job-store answers a write with a 302 to
-  `/`, and `/` renders the whole inbox, re-ranking every open row: the
-  expensive page the health probes were moved off (#50). A 302 from a write
-  means the write happened; it is reported as success and not followed.
+- Never follow a redirect. `/` renders the whole inbox, re-ranking every
+  open row: the expensive page the health probes were moved off (#50).
+- Refuse to write to a job-store older than the API this server needs. An
+  older one ignores `expected_url` and replaces every outcome field instead
+  of patching, so a write could land on the wrong posting or wipe recorded
+  outcome fields. Before the first write, the client checks that
+  `/jobs/seen` exists (added in the same release as those guarantees).
 """
 
 from __future__ import annotations
@@ -44,6 +47,20 @@ class JobStoreClient:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self._opener = urllib.request.build_opener(_NoRedirect)
+        self._api_checked = False
+
+    def _require_write_api(self):
+        """Raise unless the job-store has the write guarantees (#96)."""
+        if self._api_checked:
+            return
+        try:
+            self._request("GET", "/jobs/seen", params={"url": "https://example.com/"})
+        except JobStoreError as err:
+            raise JobStoreError(
+                "job-store is too old for writes from this server (no "
+                "/jobs/seen, so no expected_url check or outcome patching); "
+                f"upgrade the job-store image. ({err})") from None
+        self._api_checked = True
 
     # -- plumbing --------------------------------------------------------------
 
@@ -65,8 +82,11 @@ class JobStoreClient:
                 body = resp.read()
         except urllib.error.HTTPError as err:
             with err:
-                if method == "POST" and err.code in (302, 303):
-                    return {"ok": True, "note": "job-store redirected; write accepted"}
+                if 300 <= err.code < 400:
+                    raise JobStoreError(
+                        f"job-store answered {err.code} (a redirect), not JSON; "
+                        "it may predate the API this server needs",
+                        status=err.code) from None
                 raise JobStoreError(_error_message(err), status=err.code) from None
         except (urllib.error.URLError, TimeoutError, OSError) as err:
             raise JobStoreError(f"job-store unreachable: {err}") from None
@@ -104,14 +124,22 @@ class JobStoreClient:
 
     # -- writes (each records a decision the user made) ----------------------
 
-    def dismiss(self, job_id: int):
-        return self._request("POST", f"/jobs/{int(job_id)}/dismiss", form={})
+    def dismiss(self, job_id: int, expected_url: str):
+        self._require_write_api()
+        return self._request("POST", f"/jobs/{int(job_id)}/dismiss",
+                             form={"expected_url": expected_url})
 
-    def record_outcome(self, job_id: int, fields: dict):
-        return self._request("POST", f"/jobs/{int(job_id)}/outcome", form=fields)
+    def record_outcome(self, job_id: int, fields: dict, expected_url: str):
+        """A patch: the job-store changes only the fields sent."""
+        self._require_write_api()
+        return self._request("POST", f"/jobs/{int(job_id)}/outcome",
+                             form={**fields, "expected_url": expected_url})
 
-    def mark_applied(self, job_id: int, branch: str | None = None):
-        form = {"branch": branch} if branch else {}
+    def mark_applied(self, job_id: int, expected_url: str, branch: str | None = None):
+        self._require_write_api()
+        form = {"expected_url": expected_url}
+        if branch:
+            form["branch"] = branch
         return self._request("POST", f"/jobs/{int(job_id)}/apply", form=form)
 
 

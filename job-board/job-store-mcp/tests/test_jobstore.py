@@ -15,6 +15,7 @@ from jobstore import JobStoreClient, JobStoreError  # noqa: E402
 
 class Stub(BaseHTTPRequestHandler):
     requests = []
+    old_store = False
 
     def log_message(self, *args):
         pass
@@ -35,6 +36,11 @@ class Stub(BaseHTTPRequestHandler):
             self._send(200, [{"id": 1}])
         elif path == "/jobs/score":
             self._send(404, {"error": "not scored"})
+        elif path == "/jobs/seen":
+            if Stub.old_store:
+                self._send(404)  # a job-store from before the MCP API
+            else:
+                self._send(200, {"seen": False})
         elif path == "/":
             self._send(500, {"error": "the inbox must never be fetched"})
         elif path == "/html":
@@ -50,6 +56,8 @@ class Stub(BaseHTTPRequestHandler):
         body = self.rfile.read(length).decode()
         Stub.requests.append(("POST", self.path, dict(self.headers), body))
         if self.path.endswith("/dismiss"):
+            self._send(200, {"id": 1, "status": "closed"})
+        elif self.path.endswith("/apply"):
             self._send(302, headers=[("Location", "/")])  # an older job-store
         elif self.path.endswith("/outcome"):
             self._send(200, {"id": 1, "status": "discovered"})
@@ -70,6 +78,8 @@ class JobStoreClientTest(unittest.TestCase):
 
     def setUp(self):
         Stub.requests.clear()
+        Stub.old_store = False
+        self.client._api_checked = False
 
     def test_list_jobs_sends_filters_and_accept(self):
         self.assertEqual(self.client.list_jobs(status="open", gated=False, since="24h", limit=5),
@@ -83,15 +93,34 @@ class JobStoreClientTest(unittest.TestCase):
         self.client.list_jobs()
         self.assertEqual(Stub.requests[0][1], "/jobs")
 
-    def test_redirect_from_a_write_is_success_and_not_followed(self):
-        self.assertTrue(self.client.dismiss(1)["ok"])
-        self.assertEqual([r[1] for r in Stub.requests], ["/jobs/1/dismiss"])
+    def test_writes_send_expected_url_after_checking_the_api(self):
+        self.assertEqual(self.client.dismiss(1, "https://x/jobs/1")["status"], "closed")
+        self.assertEqual([r[1] for r in Stub.requests],
+                         ["/jobs/seen?url=https%3A%2F%2Fexample.com%2F", "/jobs/1/dismiss"])
+        self.assertEqual(urllib.parse.parse_qs(Stub.requests[1][3]),
+                         {"expected_url": ["https://x/jobs/1"]})
+        self.client.dismiss(1, "https://x/jobs/1")   # the check is cached
+        self.assertEqual(len(Stub.requests), 3)
+
+    def test_old_job_store_gets_no_writes(self):
+        Stub.old_store = True
+        with self.assertRaises(JobStoreError) as ctx:
+            self.client.dismiss(1, "https://x/jobs/1")
+        self.assertIn("too old", str(ctx.exception))
+        self.assertFalse(any(r[0] == "POST" for r in Stub.requests))
+
+    def test_redirect_is_an_error_and_is_not_followed(self):
+        with self.assertRaises(JobStoreError) as ctx:
+            self.client.mark_applied(1, "https://x/jobs/1")
+        self.assertEqual(ctx.exception.status, 302)
+        self.assertNotIn("/", [r[1] for r in Stub.requests])
 
     def test_outcome_posts_form(self):
-        self.client.record_outcome(1, {"callback": "1", "notes": "a b"})
-        _, _, headers, body = Stub.requests[0]
+        self.client.record_outcome(1, {"callback": "1", "notes": "a b"}, "https://x/jobs/1")
+        _, _, headers, body = Stub.requests[-1]
         self.assertEqual(headers["Content-Type"], "application/x-www-form-urlencoded")
-        self.assertEqual(urllib.parse.parse_qs(body), {"callback": ["1"], "notes": ["a b"]})
+        self.assertEqual(urllib.parse.parse_qs(body),
+                         {"callback": ["1"], "notes": ["a b"], "expected_url": ["https://x/jobs/1"]})
 
     def test_unscored_url_is_none_not_an_error(self):
         self.assertIsNone(self.client.get_score("https://example.com/x"))

@@ -273,8 +273,18 @@ mcp:
 ```
 
 ```bash
-helm upgrade job-store ./helm --reuse-values \
+helm upgrade job-store ./helm -n job-board --reuse-values \
   --set mcp.enabled=true --set mcp.token="$(openssl rand -hex 32)"
+```
+
+**Rotating the token.** With `mcp.token`, `helm upgrade` with the new value
+rolls the pod. With `mcp.existingSecret`, the chart can't see the Secret's
+contents, so after updating it restart the Deployment yourself, or the old
+token keeps working until the pod restarts:
+
+```bash
+kubectl -n job-board rollout restart deployment/job-store-mcp
+kubectl -n job-board rollout status deployment/job-store-mcp
 ```
 
 | Key | Default | Notes |
@@ -295,8 +305,10 @@ helm upgrade job-store ./helm --reuse-values \
 > the MCP server. Keep both on a trusted network, as for the inbox.
 
 The MCP pods carry their own `app.kubernetes.io/name` (`<name>-mcp`), so the
-job-store Service never selects them. The Deployment runs one replica, because
-its limits are kept in memory.
+job-store Service never selects them; the chart refuses to render if a long
+name override would make the two collide. The Deployment runs one replica with
+the `Recreate` strategy, because its limits are kept in memory: two serving
+pods would mean two write budgets. A restart resets both limits.
 
 ## Firefox extension
 

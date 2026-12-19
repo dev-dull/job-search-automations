@@ -22,6 +22,7 @@ except ImportError:  # pragma: no cover - depends on the environment
 import guard  # noqa: E402
 from jobstore import JobStoreError  # noqa: E402
 
+U = "https://boards.greenhouse.io/acme/jobs/1"
 READS = {"search_inbox", "get_job", "get_score", "is_seen", "list_companies"}
 WRITES = {"dismiss_job", "record_outcome", "mark_applied"}
 
@@ -51,16 +52,18 @@ class FakeClient:
     def companies(self):
         return [{"id": 1, "name": "Acme", "deny_list": ["x"]}]
 
-    def dismiss(self, job_id):
-        self.calls.append(("dismiss", job_id))
+    def dismiss(self, job_id, expected_url):
+        self.calls.append(("dismiss", job_id, expected_url))
         return {"id": job_id, "status": "closed"}
 
-    def record_outcome(self, job_id, form):
-        self.calls.append(("record_outcome", job_id, form))
+    def record_outcome(self, job_id, form, expected_url):
+        if job_id != 1:
+            raise JobStoreError("job-store 404: job not found", status=404)
+        self.calls.append(("record_outcome", job_id, form, expected_url))
         return {"id": job_id, "status": "discovered"}
 
-    def mark_applied(self, job_id, branch=None):
-        self.calls.append(("mark_applied", job_id, branch))
+    def mark_applied(self, job_id, expected_url, branch=None):
+        self.calls.append(("mark_applied", job_id, expected_url, branch))
         return {"id": job_id, "status": "applied"}
 
 
@@ -89,6 +92,8 @@ class ServerTest(unittest.TestCase):
         for name in WRITES:
             self.assertFalse(tools[name].annotations.read_only_hint, name)
             self.assertTrue(tools[name].annotations.destructive_hint, name)
+            self.assertFalse(tools[name].annotations.idempotent_hint, name)
+            self.assertIn("url", tools[name].input_schema["required"], name)
 
     def test_no_scoring_company_or_admin_tools(self):
         names = " ".join(t.name for t in asyncio.run(self.srv.list_tools()))
@@ -103,34 +108,39 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(audit, [])  # reads are not audited as writes
 
     def test_writes_are_audited_and_capped(self):
-        _, a1 = self.call("dismiss_job", {"job_id": 1})
-        _, a2 = self.call("mark_applied", {"job_id": 1})
+        _, a1 = self.call("dismiss_job", {"job_id": 1, "url": U})
+        _, a2 = self.call("mark_applied", {"job_id": 1, "url": U})
         self.assertTrue(a1[0]["ok"] and a2[0]["ok"])
         from mcp.server.mcpserver.exceptions import ToolError
         out = io.StringIO()
         with contextlib.redirect_stdout(out), self.assertRaises(ToolError) as ctx:
-            asyncio.run(self.srv.call_tool("dismiss_job", {"job_id": 1}))
+            asyncio.run(self.srv.call_tool("dismiss_job", {"job_id": 1, "url": U}))
         self.assertIn("Write limit", str(ctx.exception))
         record = json.loads(out.getvalue())
         self.assertFalse(record["ok"])
         self.assertEqual(record["detail"], "write cap reached")
         self.assertEqual([c[0] for c in self.client.calls], ["dismiss", "mark_applied"])
 
-    def test_record_outcome_merges_with_what_is_recorded(self):
-        _, audit = self.call("record_outcome", {"job_id": 1, "callback": True})
-        _, job_id, form = self.client.calls[-1]
-        # referral and notes were already set; a callback must not wipe them
-        self.assertEqual(form, {"referral": "1", "callback": "1", "notes": "met at a meetup"})
-        self.assertEqual(audit[0]["args"], {"job_id": 1, "callback": True})
+    def test_record_outcome_sends_only_the_given_fields(self):
+        _, audit = self.call("record_outcome", {"job_id": 1, "url": U, "callback": True})
+        self.assertEqual(self.client.calls[-1], ("record_outcome", 1, {"callback": "1"}, U))
+        self.assertEqual(audit[0]["args"], {"job_id": 1, "url": U, "callback": True})
 
     def test_record_outcome_can_clear_a_flag(self):
-        self.call("record_outcome", {"job_id": 1, "referral": False})
-        self.assertNotIn("referral", self.client.calls[-1][2])
+        self.call("record_outcome", {"job_id": 1, "url": U, "referral": False})
+        self.assertEqual(self.client.calls[-1][2], {"referral": "0"})
 
     def test_record_outcome_needs_a_field(self):
         from mcp.server.mcpserver.exceptions import ToolError
         with self.assertRaises(ToolError):
-            asyncio.run(self.srv.call_tool("record_outcome", {"job_id": 1}))
+            asyncio.run(self.srv.call_tool("record_outcome", {"job_id": 1, "url": U}))
+
+    def test_write_tools_require_the_url(self):
+        from mcp.server.mcpserver.exceptions import ToolError
+        for name in WRITES:
+            with self.assertRaises(ToolError, msg=name):
+                asyncio.run(self.srv.call_tool(name, {"job_id": 1, "offer": True}))
+        self.assertEqual(self.client.calls, [])
 
     def test_job_store_errors_become_tool_errors(self):
         from mcp.server.mcpserver.exceptions import ToolError
@@ -142,10 +152,10 @@ class ServerTest(unittest.TestCase):
         from mcp.server.mcpserver.exceptions import ToolError
         out = io.StringIO()
         with contextlib.redirect_stdout(out), self.assertRaises(ToolError):
-            asyncio.run(self.srv.call_tool("record_outcome", {"job_id": 99, "offer": True}))
-        # the merge read failed before any write was attempted: nothing audited, nothing sent
-        self.assertEqual(out.getvalue(), "")
-        self.assertFalse(any(c[0] == "record_outcome" for c in self.client.calls))
+            asyncio.run(self.srv.call_tool("record_outcome", {"job_id": 99, "url": U, "offer": True}))
+        record = json.loads(out.getvalue())
+        self.assertFalse(record["ok"])
+        self.assertIn("job not found", record["detail"])
 
     def test_get_score_unscored(self):
         result, _ = self.call("get_score", {"url": "https://example.com/j"})

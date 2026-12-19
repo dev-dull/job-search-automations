@@ -32,9 +32,16 @@ log = logging.getLogger("job-store-mcp")
 READ = ToolAnnotations(read_only_hint=True, destructive_hint=False,
                        idempotent_hint=True, open_world_hint=False)
 # No reopen endpoint exists, so every write is destructive from the API's
-# point of view: clients should confirm before calling these.
+# point of view: clients should confirm before calling these. Not idempotent
+# either: a replayed mark_applied rewrites the timestamp and can undo a
+# dismissal the user made in between.
 WRITE = ToolAnnotations(read_only_hint=False, destructive_hint=True,
-                        idempotent_hint=True, open_world_hint=False)
+                        idempotent_hint=False, open_world_hint=False)
+
+URL_FIELD = Field(description=(
+    "the posting's URL, as returned by search_inbox or get_job. The job-store "
+    "refuses the write if job_id now names a different posting (ids can be "
+    "reused after a posting is deleted)"))
 
 INSTRUCTIONS = (
     "Tools for one person's job board. Each posting has a rank (desirability-"
@@ -144,15 +151,17 @@ def build_server(client: JobStoreClient, write_limit: SlidingWindow) -> MCPServe
     # -- writes ----------------------------------------------------------------
 
     @mcp.tool(annotations=WRITE)
-    async def dismiss_job(job_id: int, ctx: Context) -> dict[str, Any]:
+    async def dismiss_job(job_id: int, url: Annotated[str, URL_FIELD],
+                          ctx: Context) -> dict[str, Any]:
         """Close a posting the user doesn't want. Cannot be undone through
         this server; only call it when the user asked to dismiss this job."""
-        return await write("dismiss_job", {"job_id": job_id}, ctx,
-                           client.dismiss, job_id)
+        return await write("dismiss_job", {"job_id": job_id, "url": url}, ctx,
+                           client.dismiss, job_id, url)
 
     @mcp.tool(annotations=WRITE)
     async def record_outcome(
         job_id: int,
+        url: Annotated[str, URL_FIELD],
         ctx: Context,
         referral: bool | None = None,
         callback: bool | None = None,
@@ -171,32 +180,24 @@ def build_server(client: JobStoreClient, write_limit: SlidingWindow) -> MCPServe
         given = {k: v for k, v in given.items() if v is not None}
         if not given:
             raise ToolError("Give at least one outcome field to record.")
-        # The job-store replaces every outcome field on each post, so merge
-        # with what's recorded rather than wipe what the user set before.
-        current = await call(client.get_job, job_id)
-        merged = {k: current.get(k) for k in _OUTCOME_FIELDS}
-        merged.update(given)
-        form = {}
-        for k in ("referral", "callback", "ghosted", "rejected", "offer"):
-            if merged.get(k):
-                form[k] = "1"
-        if merged.get("callback_at"):
-            form["callback_at"] = str(merged["callback_at"])
-        if merged.get("notes"):
-            form["notes"] = str(merged["notes"])
-        return await write("record_outcome", {"job_id": job_id, **given}, ctx,
-                           client.record_outcome, job_id, form)
+        # The job-store applies these as one patch (only these fields change),
+        # so there's no read-merge-write here to race with another update.
+        form = {k: ("1" if v else "0") if isinstance(v, bool) else str(v)
+                for k, v in given.items()}
+        return await write("record_outcome", {"job_id": job_id, "url": url, **given}, ctx,
+                           client.record_outcome, job_id, form, url)
 
     @mcp.tool(annotations=WRITE)
     async def mark_applied(
         job_id: int,
+        url: Annotated[str, URL_FIELD],
         ctx: Context,
         branch: Annotated[str | None, Field(description="resume branch name; the board generates one if omitted")] = None,
     ) -> dict[str, Any]:
         """Record that the user applied to this posting. This only records an
         application the user already made; it never applies to anything."""
-        return await write("mark_applied", {"job_id": job_id, "branch": branch}, ctx,
-                           client.mark_applied, job_id, branch)
+        return await write("mark_applied", {"job_id": job_id, "url": url, "branch": branch},
+                           ctx, client.mark_applied, job_id, url, branch)
 
     @mcp.custom_route("/healthz", methods=["GET"])
     async def healthz(request: Request) -> JSONResponse:

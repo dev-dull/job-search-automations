@@ -1,4 +1,5 @@
 {{- if .Values.mcp.enabled }}
+{{- include "job-store.mcp.validate" . }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -9,6 +10,10 @@ spec:
   # One replica: the write cap and the failed-auth breaker are in-memory, so
   # more replicas would multiply both limits.
   replicas: 1
+  # Recreate, not RollingUpdate: during a rolling update the old and new pod
+  # would both serve, each with its own write budget and breaker.
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       {{- include "job-store.mcp.selectorLabels" . | nindent 6 }}
@@ -17,7 +22,9 @@ spec:
       labels:
         {{- include "job-store.mcp.selectorLabels" . | nindent 8 }}
       annotations:
-        # Roll the pod when the token changes.
+        # Roll the pod when mcp.token changes. A token in an existingSecret is
+        # outside the chart's view: after rotating it, restart the Deployment
+        # (see the chart README) or the old token keeps working.
         checksum/token: {{ (printf "%v%v" .Values.mcp.token .Values.mcp.existingSecret) | sha256sum | trunc 16 | quote }}
     spec:
       {{- with .Values.imagePullSecrets }}

@@ -19,12 +19,19 @@ needs no Anthropic key, and never opens the SQLite file.
 | `is_seen` | read | whether the board already holds a URL, by its dedupe key |
 | `list_companies` | read | the watched companies |
 | `dismiss_job` | write | close a posting |
-| `record_outcome` | write | referral / callback / ghosted / rejected / offer / notes; merges with what's recorded |
+| `record_outcome` | write | referral / callback / ghosted / rejected / offer / notes; only the fields given change |
 | `mark_applied` | write | record that the user applied |
 
 The writes only record decisions the user made, and **none of them can be
-undone through the API**, so they're annotated destructive and clients should
-confirm before calling them.
+undone through the API**, so they're annotated destructive (and not
+idempotent), and clients should confirm before calling them.
+
+Every write takes the posting's `url` as well as its id. The job-store refuses
+the write (409) if the id now names a different posting, since SQLite can reuse
+a deleted row's id. Outcome updates are applied by the job-store as a single
+patch, so two updates to different fields can't erase each other. Writes need
+a job-store from the same release or later; against an older one the server
+refuses to write rather than lose those guarantees.
 
 Deliberately absent: paid scoring, adding or editing companies, the
 `/admin/*` routes, and anything that applies to a job.
