@@ -269,20 +269,44 @@ def get_job_by_url(url):
         return dict(row) if row else None
 
 
-def list_jobs(*, statuses=None, order="rank_score DESC NULLS LAST"):
+def list_jobs(*, statuses=None, order="rank_score DESC NULLS LAST",
+              gated=None, since=None):
+    """Rows joined with their outcome. Optional filters: `statuses` (list),
+    `gated` (bool), and `since` (a UTC datetime; rows discovered at or after
+    it). `discovered_at` is SQLite's CURRENT_TIMESTAMP text, UTC
+    'YYYY-MM-DD HH:MM:SS', so a same-format string compares correctly."""
     sql = """
         SELECT j.*, o.referral, o.callback, o.callback_at, o.ghosted, o.rejected, o.offer, o.notes
         FROM jobs j
         LEFT JOIN outcomes o ON o.job_id = j.id
     """
-    params = []
+    where, params = [], []
     if statuses:
         placeholders = ",".join(["?"] * len(statuses))
-        sql += f" WHERE j.status IN ({placeholders})"
+        where.append(f"j.status IN ({placeholders})")
         params.extend(statuses)
+    if gated is not None:
+        where.append("COALESCE(j.gated, 0) = ?")
+        params.append(1 if gated else 0)
+    if since is not None:
+        where.append("j.discovered_at >= ?")
+        params.append(since.strftime("%Y-%m-%d %H:%M:%S"))
+    if where:
+        sql += " WHERE " + " AND ".join(where)
     sql += f" ORDER BY {order}"
     with cursor() as conn:
         return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+
+def get_job_by_dedupe_key(key):
+    """The lowest-id row with this dedupe key, or None."""
+    if not key:
+        return None
+    with cursor() as conn:
+        row = conn.execute(
+            "SELECT id, status, fit_score FROM jobs WHERE dedupe_key = ? "
+            "ORDER BY id LIMIT 1", (key,)).fetchone()
+        return dict(row) if row else None
 
 
 def update_status(job_id, status):
@@ -341,6 +365,16 @@ def status_counts():
 # ---------------------------------------------------------------------------
 # Outcomes
 # ---------------------------------------------------------------------------
+
+def ensure_outcome(job_id):
+    """Create an empty outcomes row if none exists; never touch an existing
+    one. (upsert_outcome overwrites every field, so calling it just to make
+    the row exist would wipe a recorded callback/referral on a second Apply.)"""
+    with cursor() as conn:
+        conn.execute(
+            "INSERT INTO outcomes (job_id, updated_at) VALUES (?, CURRENT_TIMESTAMP) "
+            "ON CONFLICT(job_id) DO NOTHING", (job_id,))
+
 
 def upsert_outcome(job_id, *, referral=False, callback=False, callback_at=None,
                    ghosted=False, rejected=False, offer=False, notes=""):

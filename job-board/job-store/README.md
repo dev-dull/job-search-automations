@@ -86,11 +86,25 @@ Read-only lookup. Returns the existing score for a URL without spending another 
 
 ### `GET /jobs?status={open|applied|closed|all}`
 
-JSON list of jobs in the named view, with live-recomputed ranks.
+JSON list of jobs in the named view, with live-recomputed ranks, best first. Optional filters (none means every matching row, as before):
+
+- `gated=0|1` — only postings that passed every hard gate (`0`) or only floored ones (`1`)
+- `since=24h|7d|<ISO date>` — only postings discovered since then (UTC)
+- `limit=1..500` — applied after the rank sort, so it keeps the best rows
+
+### `GET /jobs/<id>`
+
+One job, decorated like a `GET /jobs` row, including its outcome fields.
+
+### `GET /jobs/seen?url=<encoded>`
+
+Whether the board already holds this posting, matched by dedupe key (computed server-side, so URL variants and tracking params still match). Returns `{url, dedupe_key, seen, id, status, scored}`. Never scores.
 
 ### `POST /jobs/<id>/{apply,dismiss,outcome}`
 
-Form-encoded. `apply` records the resume-repo branch name; `dismiss` closes the row; `outcome` records `referral`, `callback`, `ghosted`, `rejected`, `offer`, `notes`. Marking `rejected` also auto-closes the row.
+Form-encoded. `apply` records the resume-repo branch name; `dismiss` closes the row; `outcome` records `referral`, `callback`, `ghosted`, `rejected`, `offer`, `notes` (it replaces every outcome field, so send them all). Marking `rejected` also auto-closes the row.
+
+Browsers get a redirect back to the inbox. A request with `Accept: application/json` gets `{"id", "status"}` instead, and a 404 for an unknown id.
 
 ### `POST /admin/rerank` `POST /admin/cleanup`
 

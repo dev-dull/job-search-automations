@@ -25,7 +25,7 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 
 import db
 import ranking
-from urls import canonicalize_url
+from urls import canonicalize_url, compute_dedupe_key
 
 
 app = Flask(__name__)
@@ -565,6 +565,29 @@ def get_resume():
         return jsonify({"error": str(err)}), 500
 
 
+JOBS_LIMIT_MAX = 500
+_SINCE_RELATIVE = re.compile(r"^(\d{1,4})([hd])$")
+
+
+def _parse_since(raw):
+    """`since` for GET /jobs: '<N>h' / '<N>d' relative to now, or an ISO date
+    or datetime (naive means UTC). Returns a naive UTC datetime, to compare
+    with `discovered_at` (SQLite CURRENT_TIMESTAMP, UTC). Raises ValueError."""
+    m = _SINCE_RELATIVE.match(raw)
+    if m:
+        n, unit = int(m.group(1)), m.group(2)
+        delta = timedelta(hours=n) if unit == "h" else timedelta(days=n)
+        return datetime.now(timezone.utc).replace(tzinfo=None) - delta
+    value = datetime.fromisoformat(raw)
+    if value.tzinfo is not None:
+        value = value.astimezone(timezone.utc).replace(tzinfo=None)
+    return value
+
+
+def _bad_request(message):
+    return jsonify({"error": message}), 400
+
+
 @app.route("/jobs", methods=["GET"])
 def list_jobs_json():
     # Mirror the UI's status filter: "open" is a logical state, not a row
@@ -577,13 +600,88 @@ def list_jobs_json():
         statuses = ["discovered", "ranked"]
     else:
         statuses = [status]
+
+    # Optional narrowing (#85). With none of these, the response is exactly
+    # what it always was: every matching row, live-ranked, best first.
+    gated = None
+    raw_gated = request.args.get("gated")
+    if raw_gated not in (None, ""):
+        if raw_gated not in ("0", "1"):
+            return _bad_request("gated must be 0 or 1")
+        gated = raw_gated == "1"
+    since = None
+    raw_since = (request.args.get("since") or "").strip()
+    if raw_since:
+        try:
+            since = _parse_since(raw_since)
+        except ValueError:
+            return _bad_request("since must be <N>h, <N>d, or an ISO date/datetime")
+    limit = None
+    raw_limit = request.args.get("limit")
+    if raw_limit not in (None, ""):
+        try:
+            limit = int(raw_limit)
+        except ValueError:
+            return _bad_request("limit must be an integer")
+        if not 1 <= limit <= JOBS_LIMIT_MAX:
+            return _bad_request(f"limit must be between 1 and {JOBS_LIMIT_MAX}")
+
     # Pull in stable order then re-rank live so consumers see fresh scores.
-    jobs = db.list_jobs(statuses=statuses, order="id DESC")
+    jobs = db.list_jobs(statuses=statuses, order="id DESC", gated=gated, since=since)
     jobs = _with_live_rank(jobs)
     jobs.sort(
         key=lambda j: -(j.get("rank_score") if j.get("rank_score") is not None else -1),
     )
+    # The limit applies after the live-rank sort, so it keeps the best rows,
+    # not the newest ones.
+    if limit is not None:
+        jobs = jobs[:limit]
     return jsonify([_decorate(j) for j in jobs])
+
+
+@app.route("/jobs/<int:job_id>", methods=["GET"])
+def get_job_json(job_id):
+    """One job, live-ranked and decorated like a GET /jobs row, including its
+    outcome fields (so API callers can merge an outcome update, #85)."""
+    row = db.get_job(job_id)
+    if not row:
+        return jsonify({"error": "job not found"}), 404
+    return jsonify(_decorate(_with_live_rank([dict(row)])[0]))
+
+
+@app.route("/jobs/seen", methods=["GET"])
+def job_seen():
+    """Whether the board already holds a posting for this URL, by dedupe key,
+    computed here so clients can't drift from `urls.compute_dedupe_key` (#85).
+    Never scores and never calls Anthropic."""
+    raw = (request.args.get("url") or "").strip()
+    if not raw:
+        return _bad_request("url is required")
+    canonical = canonicalize_url(raw)
+    key = compute_dedupe_key(canonical)
+    row = db.get_job_by_dedupe_key(key)
+    return jsonify({
+        "url": canonical,
+        "dedupe_key": key,
+        "seen": row is not None,
+        "id": row["id"] if row else None,
+        "status": row["status"] if row else None,
+        "scored": bool(row and row.get("fit_score") is not None),
+    })
+
+
+def _wants_json():
+    """True when the caller asked for JSON (the MCP server, scripts) rather
+    than the inbox's form-post-and-redirect flow."""
+    return request.accept_mimetypes.best == "application/json"
+
+
+def _action_result(job_id, redirect_to):
+    """JSON for API callers, the usual redirect for the browser."""
+    if _wants_json():
+        row = db.get_job(job_id)
+        return jsonify({"id": job_id, "status": row["status"] if row else None})
+    return redirect(redirect_to)
 
 
 # ---------------------------------------------------------------------------
@@ -594,21 +692,29 @@ def list_jobs_json():
 def apply_job(job_id):
     row = db.get_job(job_id)
     if not row:
+        if _wants_json():
+            return jsonify({"error": "job not found"}), 404
         abort(404)
     branch = (request.form.get("branch") or "").strip() or _generate_branch_name(dict(row))
     db.mark_applied(job_id, branch)
-    db.upsert_outcome(job_id)  # ensure outcomes row exists
-    return redirect(url_for("index", status="applied"))
+    db.ensure_outcome(job_id)  # create the outcomes row without wiping one
+    return _action_result(job_id, url_for("index", status="applied"))
 
 
 @app.route("/jobs/<int:job_id>/dismiss", methods=["POST"])
 def dismiss_job(job_id):
+    # The browser flow has always redirected even for a missing id; API
+    # callers get a real 404 instead of a silent no-op.
+    if _wants_json() and not db.get_job(job_id):
+        return jsonify({"error": "job not found"}), 404
     db.update_status(job_id, "closed")
-    return redirect(url_for("index", status=request.args.get("status", "open")))
+    return _action_result(job_id, url_for("index", status=request.args.get("status", "open")))
 
 
 @app.route("/jobs/<int:job_id>/outcome", methods=["POST"])
 def record_outcome(job_id):
+    if _wants_json() and not db.get_job(job_id):
+        return jsonify({"error": "job not found"}), 404
     rejected = bool(request.form.get("rejected"))
     db.upsert_outcome(
         job_id,
@@ -625,7 +731,7 @@ def record_outcome(job_id):
     # row stays intact (cascade-protected), so historical stats are kept.
     if rejected:
         db.update_status(job_id, "closed")
-    return redirect(url_for("index", status="applied"))
+    return _action_result(job_id, url_for("index", status="applied"))
 
 
 CLEANUP_DAYS_KEY = "cleanup_days_threshold"

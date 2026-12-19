@@ -1,0 +1,185 @@
+"""JSON API additions for API clients such as the MCP server (#85).
+
+Pins: GET /jobs filters (gated, since, limit) and that no filter means the old
+behaviour; GET /jobs/<id>; GET /jobs/seen dedupes by key across URL variants
+and never scores; the write routes answer JSON to API callers but still
+redirect the browser; and a second Apply keeps a recorded outcome.
+
+Needs Flask (requirements.txt); skipped when it isn't installed. db.DB_PATH is
+assigned before `app` is imported, because importing app runs db.init_db().
+"""
+
+import json
+import os
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+try:
+    import flask  # noqa: F401
+except ImportError:  # pragma: no cover - depends on the environment
+    flask = None
+
+import db  # noqa: E402
+
+JSON = {"Accept": "application/json"}
+BROWSER = {"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"}
+
+
+def _job(n, *, fit=80, gated=0, desirability=60):
+    analysis = {"candidate_score": fit, "desirability_score": desirability,
+                "gate_failures": []}
+    return db.upsert_job(
+        url=f"https://boards.greenhouse.io/acme/jobs/{n}", company="Acme",
+        title=f"Role {n}", description="d" * 200,
+        ats_platform="greenhouse", posted_at=None, discovered_by="test",
+        fit_score=fit, analysis_json=json.dumps(analysis),
+        desirability_score=desirability, gated=gated)
+
+
+def _set_discovered(job_id, when):
+    with db.cursor() as conn:
+        conn.execute("UPDATE jobs SET discovered_at = ? WHERE id = ?",
+                     (when.strftime("%Y-%m-%d %H:%M:%S"), job_id))
+
+
+@unittest.skipIf(flask is None, "Flask not installed")
+class JobsApiTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        db.DB_PATH = Path(tempfile.mkdtemp()) / "api-test.db"
+        import app as app_module
+        cls.client = app_module.app.test_client()
+
+    def setUp(self):
+        db.DB_PATH = Path(tempfile.mkdtemp()) / "api-test.db"
+        db.init_db()
+
+    def _jobs(self, query=""):
+        resp = self.client.get("/jobs" + query)
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        return resp.get_json()
+
+    # -- GET /jobs filters --------------------------------------------------
+
+    def test_no_filters_returns_every_row_best_first(self):
+        _job(1, fit=50, desirability=50)
+        _job(2, fit=95, desirability=95)
+        _job(3, fit=70, desirability=70, gated=1)
+        rows = self._jobs()
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows[0]["title"], "Role 2")
+
+    def test_gated_filter(self):
+        _job(1, gated=0)
+        _job(2, gated=1)
+        self.assertEqual([r["title"] for r in self._jobs("?gated=0")], ["Role 1"])
+        self.assertEqual([r["title"] for r in self._jobs("?gated=1")], ["Role 2"])
+
+    def test_since_relative_and_absolute(self):
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        old = _job(1)
+        new = _job(2)
+        _set_discovered(old, now - timedelta(days=3))
+        _set_discovered(new, now - timedelta(hours=2))
+        self.assertEqual([r["title"] for r in self._jobs("?since=24h")], ["Role 2"])
+        self.assertEqual(len(self._jobs("?since=7d")), 2)
+        day = (now - timedelta(days=1)).date().isoformat()
+        self.assertEqual([r["title"] for r in self._jobs(f"?since={day}")], ["Role 2"])
+
+    def test_limit_keeps_the_best_rows_not_the_newest(self):
+        _job(1, fit=95, desirability=95)   # oldest id, best rank
+        _job(2, fit=40, desirability=40)
+        _job(3, fit=60, desirability=60)
+        self.assertEqual([r["title"] for r in self._jobs("?limit=2")],
+                         ["Role 1", "Role 3"])
+
+    def test_filters_combine_with_status(self):
+        a = _job(1)
+        _job(2, gated=1)
+        with db.cursor() as conn:
+            conn.execute("UPDATE jobs SET status = 'closed' WHERE id = ?", (a,))
+        self.assertEqual(self._jobs("?status=open&gated=0"), [])
+
+    def test_bad_params_are_400(self):
+        for q in ("?gated=yes", "?since=tomorrow", "?since=5w", "?limit=0",
+                  "?limit=501", "?limit=ten"):
+            resp = self.client.get("/jobs" + q)
+            self.assertEqual(resp.status_code, 400, q)
+            self.assertIn("error", resp.get_json())
+
+    # -- GET /jobs/<id> -----------------------------------------------------
+
+    def test_get_one_job(self):
+        jid = _job(1)
+        resp = self.client.get(f"/jobs/{jid}")
+        self.assertEqual(resp.status_code, 200)
+        body = resp.get_json()
+        self.assertEqual(body["id"], jid)
+        self.assertIn("rank_score", body)
+        self.assertEqual(self.client.get("/jobs/9999").status_code, 404)
+
+    # -- GET /jobs/seen -----------------------------------------------------
+
+    def test_seen_matches_url_variants_by_key(self):
+        jid = _job(7)
+        for variant in ("https://boards.greenhouse.io/acme/jobs/7",
+                        "https://boards.greenhouse.io/acme/jobs/7?utm_source=x",
+                        "https://example.com/careers?gh_jid=7"):
+            body = self.client.get("/jobs/seen", query_string={"url": variant}).get_json()
+            self.assertTrue(body["seen"], variant)
+            self.assertEqual(body["id"], jid)
+            self.assertEqual(body["dedupe_key"], "gh:7")
+            self.assertTrue(body["scored"])
+
+    def test_seen_unknown_and_missing(self):
+        body = self.client.get("/jobs/seen", query_string={
+            "url": "https://boards.greenhouse.io/acme/jobs/8"}).get_json()
+        self.assertFalse(body["seen"])
+        self.assertIsNone(body["id"])
+        self.assertEqual(self.client.get("/jobs/seen").status_code, 400)
+
+    # -- write routes: JSON for API callers, redirect for the browser -------
+
+    def test_dismiss_json_and_browser(self):
+        a, b = _job(1), _job(2)
+        resp = self.client.post(f"/jobs/{a}/dismiss", headers=JSON)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json(), {"id": a, "status": "closed"})
+        resp = self.client.post(f"/jobs/{b}/dismiss", headers=BROWSER)
+        self.assertEqual(resp.status_code, 302)
+        self.assertEqual(self.client.post("/jobs/9999/dismiss", headers=JSON).status_code, 404)
+        # the browser flow keeps its old no-op redirect for a missing id
+        self.assertEqual(self.client.post("/jobs/9999/dismiss", headers=BROWSER).status_code, 302)
+
+    def test_outcome_json(self):
+        jid = _job(1)
+        resp = self.client.post(f"/jobs/{jid}/outcome", headers=JSON,
+                                data={"callback": "1", "notes": "phone screen"})
+        self.assertEqual(resp.status_code, 200)
+        row = self.client.get(f"/jobs/{jid}").get_json()
+        self.assertEqual(row["callback"], 1)
+        self.assertEqual(row["notes"], "phone screen")
+        resp = self.client.post(f"/jobs/{jid}/outcome", headers=JSON, data={"rejected": "1"})
+        self.assertEqual(resp.get_json()["status"], "closed")
+        self.assertEqual(self.client.post("/jobs/9999/outcome", headers=JSON).status_code, 404)
+
+    def test_apply_json_and_second_apply_keeps_outcome(self):
+        jid = _job(1)
+        resp = self.client.post(f"/jobs/{jid}/apply", headers=JSON)
+        self.assertEqual(resp.get_json(), {"id": jid, "status": "applied"})
+        self.client.post(f"/jobs/{jid}/outcome", headers=JSON,
+                         data={"callback": "1", "referral": "1"})
+        self.client.post(f"/jobs/{jid}/apply", headers=JSON)
+        row = self.client.get(f"/jobs/{jid}").get_json()
+        self.assertEqual((row["callback"], row["referral"]), (1, 1))
+        self.assertEqual(self.client.post("/jobs/9999/apply", headers=JSON).status_code, 404)
+        self.assertEqual(self.client.post(f"/jobs/{jid}/apply", headers=BROWSER).status_code, 302)
+
+
+if __name__ == "__main__":
+    unittest.main()
