@@ -614,7 +614,7 @@ def list_jobs_json():
     if raw_since:
         try:
             since = _parse_since(raw_since)
-        except ValueError:
+        except (ValueError, OverflowError):
             return _bad_request("since must be <N>h, <N>d, or an ISO date/datetime")
     limit = None
     raw_limit = request.args.get("limit")
@@ -677,47 +677,53 @@ def _wants_json():
 
 
 def _api_target(job_id):
-    """For JSON callers: (row, None), or (None, error response).
+    """For JSON callers: (row, expected_key, None) or (None, None, error).
 
     `expected_url`, when sent, must resolve to the row's dedupe key. SQLite
     can hand a deleted row's id to a new posting, so a caller that picked an
     id earlier (an agent between listing and acting) sends the posting's URL
-    to be sure the write still lands on the posting the user chose."""
+    to be sure the write lands on the posting the user chose. This early
+    check gives a clear error; the write itself re-checks the key in the same
+    statement, so the id can't change hands in between."""
     row = db.get_job(job_id)
     if not row:
-        return None, (jsonify({"error": "job not found"}), 404)
+        return None, None, (jsonify({"error": "job not found"}), 404)
     expected = (request.form.get("expected_url") or "").strip()
+    key = None
     if expected:
         key = compute_dedupe_key(canonicalize_url(expected))
         if key != row["dedupe_key"]:
-            return None, (jsonify({
-                "error": f"job {job_id} is a different posting than expected_url",
-                "url": row["url"]}), 409)
-    return row, None
+            return None, None, _changed(job_id, row["url"])
+    return row, key, None
 
 
-def _action_result(job_id, redirect_to):
-    """JSON for API callers, the usual redirect for the browser."""
-    if _wants_json():
-        row = db.get_job(job_id)
-        return jsonify({"id": job_id, "status": row["status"] if row else None})
-    return redirect(redirect_to)
+def _changed(job_id, url=None):
+    return jsonify({"error": f"job {job_id} is a different posting than expected_url, "
+                             "or no longer exists", "url": url}), 409
+
+
+def _done(job_id, status):
+    """The JSON result of a committed write."""
+    return jsonify({"id": job_id, "status": status})
 
 
 @app.route("/jobs/<int:job_id>/apply", methods=["POST"])
 def apply_job(job_id):
     if _wants_json():
-        row, error = _api_target(job_id)
+        row, key, error = _api_target(job_id)
         if error:
             return error
-    else:
-        row = db.get_job(job_id)
-        if not row:
-            abort(404)
+        branch = (request.form.get("branch") or "").strip() or _generate_branch_name(dict(row))
+        if not db.mark_applied_guarded(job_id, branch, key):
+            return _changed(job_id)
+        return _done(job_id, "applied")
+    row = db.get_job(job_id)
+    if not row:
+        abort(404)
     branch = (request.form.get("branch") or "").strip() or _generate_branch_name(dict(row))
     db.mark_applied(job_id, branch)
     db.ensure_outcome(job_id)  # create the outcomes row without wiping one
-    return _action_result(job_id, url_for("index", status="applied"))
+    return redirect(url_for("index", status="applied"))
 
 
 @app.route("/jobs/<int:job_id>/dismiss", methods=["POST"])
@@ -725,11 +731,14 @@ def dismiss_job(job_id):
     # The browser flow has always redirected even for a missing id; API
     # callers get a real 404 instead of a silent no-op.
     if _wants_json():
-        _, error = _api_target(job_id)
+        _, key, error = _api_target(job_id)
         if error:
             return error
+        if not db.set_status_guarded(job_id, "closed", key):
+            return _changed(job_id)
+        return _done(job_id, "closed")
     db.update_status(job_id, "closed")
-    return _action_result(job_id, url_for("index", status=request.args.get("status", "open")))
+    return redirect(url_for("index", status=request.args.get("status", "open")))
 
 
 _TRUE = {"1", "true", "on", "yes"}
@@ -741,7 +750,7 @@ def record_outcome(job_id):
     if _wants_json():
         # API callers patch: only the fields they send change, applied in one
         # statement, so a concurrent update to another field isn't erased.
-        _, error = _api_target(job_id)
+        _, key, error = _api_target(job_id)
         if error:
             return error
         fields = {}
@@ -756,16 +765,25 @@ def record_outcome(job_id):
                 fields[name] = request.form[name].strip() or None
         if not fields:
             return _bad_request("send at least one outcome field")
-        db.patch_outcome(job_id, fields)
-        return _action_result(job_id, None)
+        status = db.patch_outcome(job_id, fields, key)
+        if status is None:
+            return _changed(job_id)
+        return _done(job_id, status)
 
-    # The inbox form sends every field, so it replaces the whole outcome.
+    # The inbox form sends every field it shows, so it replaces the outcome.
+    # It doesn't show callback_at (API clients can set it), so keep the
+    # recorded date unless the form actually sent one.
     rejected = bool(request.form.get("rejected"))
+    if "callback_at" in request.form:
+        callback_at = request.form.get("callback_at") or None
+    else:
+        current = db.get_job(job_id)
+        callback_at = current["callback_at"] if current else None
     db.upsert_outcome(
         job_id,
         referral=bool(request.form.get("referral")),
         callback=bool(request.form.get("callback")),
-        callback_at=request.form.get("callback_at") or None,
+        callback_at=callback_at,
         ghosted=bool(request.form.get("ghosted")),
         rejected=rejected,
         offer=bool(request.form.get("offer")),
@@ -877,7 +895,8 @@ def cleanup_stale():
                     pass
 
     to_delete = set(age_stale_ids) | set(dead_ids)
-    deleted = db.delete_jobs(list(to_delete))
+    # Re-checked at delete time: the sweep above can take a while.
+    deleted = db.delete_cleanup_candidates(list(to_delete))
 
     return redirect(url_for(
         "index",
