@@ -34,6 +34,7 @@ separate charts/issues, added incrementally:
 | Secret (`ANTHROPIC_API_KEY`, resume) | #37 | done — see [Secrets](#secrets) |
 | Ingress + TLS | #38 | done — see [Ingress + TLS](#ingress--tls) (disabled by default) |
 | Poller CronJob | #39 | done — see [Scheduled poller](#scheduled-poller) (enabled by default) |
+| MCP server | #85 | see [MCP server](#mcp-server) (disabled by default) |
 
 ## Key values
 
@@ -247,6 +248,55 @@ poller:
 - `timesPerDay: N` runs N times/day evenly spaced on the hour (6 → every 4h, the
   default; 24 → hourly). For exact control of minutes/times, use `times` or
   `schedule`.
+
+## MCP server
+
+Disabled by default. `mcp.enabled: true` adds a separate Deployment, Service
+and Secret (and, optionally, an Ingress) running
+[job-store-mcp](../../job-store-mcp/README.md): an MCP server that lets a
+client like Claude Code read and triage the board. It calls the job-store's
+in-cluster Service, holds no data and no Anthropic key, and has no scoring,
+company or admin tools.
+
+```yaml
+mcp:
+  enabled: true
+  token: ""              # or existingSecret: my-mcp-secret (key: mcp-token)
+  ingress:
+    enabled: true
+    className: nginx
+    hosts:
+      - host: job-store-mcp.internal.example.com
+        paths:
+          - path: /mcp
+            pathType: Prefix
+```
+
+```bash
+helm upgrade job-store ./helm --reuse-values \
+  --set mcp.enabled=true --set mcp.token="$(openssl rand -hex 32)"
+```
+
+| Key | Default | Notes |
+|---|---|---|
+| `mcp.enabled` | `false` | |
+| `mcp.image.repository` / `tag` | `ghcr.io/dev-dull/job-store-mcp` / `latest` | pin to a `{git-sha}` in production |
+| `mcp.token` | `""` | **required** when enabled without `existingSecret`; 32+ characters |
+| `mcp.existingSecret` | `""` | a Secret with key `mcp-token` |
+| `mcp.jobStoreUrl` | `""` | empty: this release's job-store Service |
+| `mcp.allowedHosts` | `[]` | extra accepted `Host` values; the Service names and MCP ingress hosts are always allowed |
+| `mcp.maxWritesPerHour` | `20` | cap on dismiss / outcome / mark-applied |
+| `mcp.maxFailedAuth` / `mcp.failedAuthWindowSec` | `10` / `300` | failed-attempt breaker |
+| `mcp.service.port` | `8080` | |
+| `mcp.ingress.*` | disabled | same shape as `ingress.*` |
+
+> ⚠️ The MCP token protects only the MCP server. **The job-store Service is
+> still unauthenticated** (#87): anything that can reach it directly bypasses
+> the MCP server. Keep both on a trusted network, as for the inbox.
+
+The MCP pods carry their own `app.kubernetes.io/name` (`<name>-mcp`), so the
+job-store Service never selects them. The Deployment runs one replica, because
+its limits are kept in memory.
 
 ## Firefox extension
 

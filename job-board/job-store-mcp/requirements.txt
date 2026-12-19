@@ -1,0 +1,4 @@
+# The official MCP Python SDK. 2.x renamed FastMCP to MCPServer; <3 so a
+# major release with API changes doesn't land in an image unreviewed.
+mcp>=2.4,<3
+uvicorn>=0.31

@@ -1,0 +1,86 @@
+{{- if .Values.mcp.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "job-store.mcp.fullname" . }}
+  labels:
+    {{- include "job-store.mcp.labels" . | nindent 4 }}
+spec:
+  # One replica: the write cap and the failed-auth breaker are in-memory, so
+  # more replicas would multiply both limits.
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "job-store.mcp.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "job-store.mcp.selectorLabels" . | nindent 8 }}
+      annotations:
+        # Roll the pod when the token changes.
+        checksum/token: {{ (printf "%v%v" .Values.mcp.token .Values.mcp.existingSecret) | sha256sum | trunc 16 | quote }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 999
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: mcp
+          image: "{{ .Values.mcp.image.repository }}:{{ .Values.mcp.image.tag }}"
+          imagePullPolicy: {{ .Values.mcp.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: PORT
+              value: "8080"
+            - name: HOME
+              value: /tmp
+            - name: MCP_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "job-store.mcp.secretName" . }}
+                  key: mcp-token
+            - name: JOB_STORE_URL
+              value: {{ include "job-store.mcp.jobStoreUrl" . | quote }}
+            - name: MCP_ALLOWED_HOSTS
+              value: {{ include "job-store.mcp.allowedHosts" . | quote }}
+            - name: MCP_MAX_WRITES_PER_HOUR
+              value: {{ .Values.mcp.maxWritesPerHour | quote }}
+            - name: MCP_MAX_FAILED_AUTH
+              value: {{ .Values.mcp.maxFailedAuth | quote }}
+            - name: MCP_FAILED_AUTH_WINDOW_SEC
+              value: {{ .Values.mcp.failedAuthWindowSec | quote }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 15
+            timeoutSeconds: 3
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+          resources:
+            {{- toYaml .Values.mcp.resources | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+{{- end }}
