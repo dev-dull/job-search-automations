@@ -455,25 +455,33 @@ def mark_applied_guarded(job_id, branch, expected_key=None):
         return True
 
 
+KEEP = object()  # upsert_outcome: leave this field as recorded
+
+
 def upsert_outcome(job_id, *, referral=False, callback=False, callback_at=None,
                    ghosted=False, rejected=False, offer=False, notes=""):
+    """Replace the outcome (the inbox form). callback_at=KEEP leaves the
+    recorded date untouched, in the same statement: the form doesn't show
+    that field, and an API client may set it at any moment."""
+    keep_date = callback_at is KEEP
+    date_update = "" if keep_date else "callback_at = excluded.callback_at,"
     with cursor() as conn:
         conn.execute(
-            """
+            f"""
             INSERT INTO outcomes (job_id, referral, callback, callback_at,
                                   ghosted, rejected, offer, notes, updated_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
             ON CONFLICT(job_id) DO UPDATE SET
                 referral = excluded.referral,
                 callback = excluded.callback,
-                callback_at = excluded.callback_at,
+                {date_update}
                 ghosted = excluded.ghosted,
                 rejected = excluded.rejected,
                 offer = excluded.offer,
                 notes = excluded.notes,
                 updated_at = CURRENT_TIMESTAMP
             """,
-            (job_id, int(referral), int(callback), callback_at,
+            (job_id, int(referral), int(callback), None if keep_date else callback_at,
              int(ghosted), int(rejected), int(offer), notes),
         )
 
@@ -759,16 +767,21 @@ def list_cleanup_candidates():
         ).fetchall()]
 
 
-def delete_cleanup_candidates(job_ids):
-    """Delete these ids, but only those still eligible for cleanup now."""
-    if not job_ids:
+def delete_cleanup_candidates(rows):
+    """Delete the swept rows that are still the same postings and still
+    eligible. Each delete matches id, url and discovered_at, so a row whose
+    id was reused for a new posting after the sweep is left alone; the
+    eligibility check sits in the same statement."""
+    if not rows:
         return 0
-    placeholders = ",".join(["?"] * len(job_ids))
+    deleted = 0
     with cursor() as conn:
-        cur = conn.execute(
-            f"DELETE FROM jobs WHERE id IN ({placeholders}) AND id IN "
-            f"(SELECT j.id FROM jobs j WHERE {_CLEANUP_ELIGIBLE})", list(job_ids))
-        return cur.rowcount
+        for r in rows:
+            deleted += conn.execute(
+                f"DELETE FROM jobs WHERE id = ? AND url = ? AND discovered_at IS ? "
+                f"AND id IN (SELECT j.id FROM jobs j WHERE {_CLEANUP_ELIGIBLE})",
+                (r["id"], r["url"], r["discovered_at"])).rowcount
+    return deleted
 
 
 def delete_jobs(job_ids):

@@ -241,13 +241,32 @@ class JobsApiTest(unittest.TestCase):
 
     def test_cleanup_rechecks_eligibility_at_delete_time(self):
         stale, acted = _job(1), _job(2)
-        ids = [r["id"] for r in db.list_cleanup_candidates()]
-        self.assertEqual(sorted(ids), [stale, acted])
+        rows = db.list_cleanup_candidates()
+        self.assertEqual(sorted(r["id"] for r in rows), [stale, acted])
         # the user records an outcome while cleanup's liveness sweep runs
         self.client.post(f"/jobs/{acted}/outcome", headers=JSON, data={"notes": "recruiter call"})
-        self.assertEqual(db.delete_cleanup_candidates(ids), 1)
+        self.assertEqual(db.delete_cleanup_candidates(rows), 1)
         self.assertEqual(self.client.get(f"/jobs/{acted}").status_code, 200)
         self.assertEqual(self.client.get(f"/jobs/{stale}").status_code, 404)
+
+    def test_cleanup_skips_a_reused_id(self):
+        old = _job(1)
+        swept = db.list_cleanup_candidates()
+        # the swept row is deleted elsewhere and its id goes to a new posting
+        with db.cursor() as conn:
+            conn.execute("DELETE FROM jobs WHERE id = ?", (old,))
+        new = _job(2)
+        self.assertEqual(new, old)  # SQLite reused the id
+        self.assertEqual(db.delete_cleanup_candidates(swept), 0)
+        self.assertEqual(self.client.get(f"/jobs/{new}").status_code, 200)
+
+    def test_browser_save_never_writes_callback_at_it_did_not_send(self):
+        jid = _job(1)
+        self.client.post(f"/jobs/{jid}/outcome", headers=JSON, data={"callback_at": "2026-12-20"})
+        db.upsert_outcome(jid, callback=True, callback_at=db.KEEP)
+        self.assertEqual(self.client.get(f"/jobs/{jid}").get_json()["callback_at"], "2026-12-20")
+        db.upsert_outcome(jid, callback=True, callback_at=None)  # an explicit clear still clears
+        self.assertIsNone(self.client.get(f"/jobs/{jid}").get_json()["callback_at"])
 
     def test_apply_json_and_second_apply_keeps_outcome(self):
         jid = _job(1)
