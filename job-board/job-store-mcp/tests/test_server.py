@@ -140,7 +140,11 @@ class ServerTest(unittest.TestCase):
         for name in WRITES:
             for args in ({"job_id": 1, "offer": True},
                          {"job_id": 1, "url": "", "offer": True},
-                         {"job_id": 1, "url": "   ", "offer": True}):
+                         {"job_id": 1, "url": "   ", "offer": True},
+                         # \S matches these, but str.strip() (the job-store's
+                         # rule) removes them
+                         {"job_id": 1, "url": "\x1c", "offer": True},
+                         {"job_id": 1, "url": " \x1f\u2028 ", "offer": True}):
                 with self.assertRaises(ToolError, msg=f"{name} {args}"):
                     asyncio.run(self.srv.call_tool(name, args))
         self.assertEqual(self.client.calls, [])

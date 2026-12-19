@@ -87,6 +87,11 @@ def build_server(client: JobStoreClient, write_limit: SlidingWindow) -> MCPServe
             raise ToolError(str(err)) from None
 
     async def write(tool: str, args: dict, ctx: Context | None, fn, *fn_args):
+        # The job-store strips expected_url and skips its identity check when
+        # nothing is left, so apply the same str.strip() rule here: it also
+        # removes characters (e.g. U+001C) that the schema's \S accepts.
+        if not str(args.get("url") or "").strip():
+            raise ToolError("url must be the posting's URL; it can't be blank.")
         who = _client_name(ctx)
         if not write_limit.try_add():
             audit(tool, args, ok=False, client=who, detail="write cap reached")
