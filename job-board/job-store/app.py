@@ -770,7 +770,24 @@ def record_outcome(job_id):
             return _changed(job_id)
         return _done(job_id, status)
 
-    # The inbox form sends every field it shows, so it replaces the outcome.
+    # The inbox form says what it showed (shown_*), so save only the fields
+    # the user changed, as a patch. A form left open while an API client
+    # recorded something (a rejection, say) then can't write the stale value
+    # back over it.
+    if request.form.get("shown"):
+        fields = {}
+        for name in db.OUTCOME_FLAGS:
+            now = bool(request.form.get(name))
+            if now != (request.form.get(f"shown_{name}") == "1"):
+                fields[name] = now
+        notes = (request.form.get("notes") or "").strip()
+        if notes != (request.form.get("shown_notes") or "").strip():
+            fields["notes"] = notes
+        if fields:
+            db.patch_outcome(job_id, fields)
+        return redirect(url_for("index", status="applied"))
+
+    # Older form (no shown_*): it sends every field it shows, so replace.
     # It doesn't show callback_at (API clients can set it), so the write
     # leaves the recorded date alone unless the form actually sent one.
     rejected = bool(request.form.get("rejected"))
