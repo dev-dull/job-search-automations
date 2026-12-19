@@ -294,6 +294,37 @@ class JobsApiTest(unittest.TestCase):
         row = self.client.get(f"/jobs/{jid}").get_json()
         self.assertEqual((row["referral"], row["notes"]), (0, "b"))
 
+    def test_ids_beyond_sqlite_range_are_404_not_500(self):
+        big = 2**63
+        self.assertEqual(self.client.get(f"/jobs/{big}").status_code, 404)
+        self.assertEqual(self.client.get(f"/jobs/{big - 1}").status_code, 404)
+        for path in ("dismiss", "apply", "outcome"):
+            resp = self.client.post(f"/jobs/{big}/{path}", headers=JSON, data={"offer": "1"})
+            self.assertEqual(resp.status_code, 404, path)
+
+    def test_expected_url_must_match_the_full_uuid(self):
+        u1 = "https://jobs.lever.co/acme/1234abcd-1111-2222-3333-444455556666"
+        u2 = "https://jobs.lever.co/acme/1234abcd-9999-8888-7777-666655554444"
+        jid = db.upsert_job(url=u1, company="Acme", title="Role", description="d" * 200,
+                            ats_platform="lever", posted_at=None, discovered_by="test",
+                            fit_score=70, analysis_json="{}")
+        # the truncated keys collide...
+        self.assertEqual(self.client.get("/jobs/seen", query_string={"url": u2}).get_json()["id"], jid)
+        # ...but a write aimed at the other posting is refused
+        resp = self.client.post(f"/jobs/{jid}/dismiss", headers=JSON, data={"expected_url": u2})
+        self.assertEqual(resp.status_code, 409)
+        resp = self.client.post(f"/jobs/{jid}/dismiss", headers=JSON, data={"expected_url": u1})
+        self.assertEqual(resp.status_code, 200)
+
+    def test_apply_refuses_over_a_recorded_rejection(self):
+        jid = _job(1)
+        self.client.post(f"/jobs/{jid}/outcome", headers=JSON, data={"rejected": "1"})
+        resp = self.client.post(f"/jobs/{jid}/apply", headers=JSON)
+        self.assertEqual(resp.status_code, 409)
+        self.assertIn("rejection", resp.get_json()["error"])
+        self.assertEqual(self.client.get(f"/jobs/{jid}").get_json()["status"], "closed")
+        self.assertFalse(db.mark_applied_guarded(jid, "b"))  # the SQL guard holds too
+
     def test_apply_json_and_second_apply_keeps_outcome(self):
         jid = _job(1)
         resp = self.client.post(f"/jobs/{jid}/apply", headers=JSON)

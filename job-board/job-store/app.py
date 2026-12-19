@@ -25,7 +25,7 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 
 import db
 import ranking
-from urls import canonicalize_url, compute_dedupe_key
+from urls import _UUID, canonicalize_url, compute_dedupe_key
 
 
 app = Flask(__name__)
@@ -643,7 +643,7 @@ def list_jobs_json():
 def get_job_json(job_id):
     """One job, live-ranked and decorated like a GET /jobs row, including its
     outcome fields (so API callers can merge an outcome update, #85)."""
-    row = db.get_job(job_id)
+    row = db.get_job(job_id) if _valid_id(job_id) else None
     if not row:
         return jsonify({"error": "job not found"}), 404
     return jsonify(_decorate(_with_live_rank([dict(row)])[0]))
@@ -685,16 +685,33 @@ def _api_target(job_id):
     to be sure the write lands on the posting the user chose. This early
     check gives a clear error; the write itself re-checks the key in the same
     statement, so the id can't change hands in between."""
-    row = db.get_job(job_id)
+    row = db.get_job(job_id) if _valid_id(job_id) else None
     if not row:
         return None, None, (jsonify({"error": "job not found"}), 404)
     expected = (request.form.get("expected_url") or "").strip()
     key = None
     if expected:
         key = compute_dedupe_key(canonicalize_url(expected))
-        if key != row["dedupe_key"]:
+        if key != row["dedupe_key"] or not _same_uuid(expected, row["url"]):
             return None, None, _changed(job_id, row["url"])
     return row, key, None
+
+
+_UUID_RE = re.compile(_UUID, re.I)
+SQLITE_MAX_ID = 2**63 - 1
+
+
+def _valid_id(job_id):
+    """Flask's int converter accepts ids SQLite can't bind (OverflowError)."""
+    return 0 < job_id <= SQLITE_MAX_ID
+
+
+def _same_uuid(a, b):
+    """Ashby, Lever and Rippling dedupe keys keep only the first 8 hex digits
+    of the posting UUID, so two postings can share a key. When both URLs carry
+    a full UUID, they must match too."""
+    ua, ub = _UUID_RE.search(a or ""), _UUID_RE.search(b or "")
+    return not (ua and ub) or ua.group(0).lower() == ub.group(0).lower()
 
 
 def _changed(job_id, url=None):
@@ -713,8 +730,12 @@ def apply_job(job_id):
         row, key, error = _api_target(job_id)
         if error:
             return error
+        if row["rejected"]:
+            return jsonify({"error": f"job {job_id} has a recorded rejection; "
+                                     "clear it before marking the job applied"}), 409
         branch = (request.form.get("branch") or "").strip() or _generate_branch_name(dict(row))
         if not db.mark_applied_guarded(job_id, branch, key):
+            # Lost a race: re-keyed, deleted, or rejected since the check above.
             return _changed(job_id)
         return _done(job_id, "applied")
     row = db.get_job(job_id)
