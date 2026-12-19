@@ -9,6 +9,7 @@ Needs Flask (requirements.txt); skipped when it isn't installed. db.DB_PATH is
 assigned before `app` is imported, because importing app runs db.init_db().
 """
 
+import importlib.util
 import json
 import os
 import sys
@@ -19,10 +20,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-try:
-    import flask  # noqa: F401
-except ImportError:  # pragma: no cover - depends on the environment
-    flask = None
+flask = importlib.util.find_spec("flask")
 
 import db  # noqa: E402
 
@@ -111,6 +109,17 @@ class JobsApiTest(unittest.TestCase):
             resp = self.client.get("/jobs" + q)
             self.assertEqual(resp.status_code, 400, q)
             self.assertIn("error", resp.get_json())
+
+    def test_since_edge_cases(self):
+        jid = _job(1)
+        _set_discovered(jid, datetime(2026, 12, 1, 12, 0, 0))
+        # fractional seconds count: 12:00:00.5 is after the row
+        self.assertEqual(self._jobs("?since=2026-12-01T12:00:00.5"), [])
+        self.assertEqual(len(self._jobs("?since=2026-12-01T12:00:00")), 1)
+        self.assertEqual(len(self._jobs("?since=0999-01-01")), 1)
+        # converts to before year 1: a 400, not a 500
+        resp = self.client.get("/jobs", query_string={"since": "0001-01-01T00:00:00+01:00"})
+        self.assertEqual(resp.status_code, 400)
 
     # -- GET /jobs/<id> -----------------------------------------------------
 
@@ -208,6 +217,37 @@ class JobsApiTest(unittest.TestCase):
         resp = self.client.post(f"/jobs/{jid}/dismiss", headers=JSON,
                                 data={"expected_url": mine})
         self.assertEqual(resp.get_json(), {"id": jid, "status": "closed"})
+
+    def test_guarded_writes_check_the_key_in_the_write_itself(self):
+        # The id now names a different posting by the time the write runs:
+        # what _api_target saw no longer holds, and nothing may be written.
+        jid = _job(1)
+        self.assertIsNone(db.patch_outcome(jid, {"offer": True}, expected_key="gh:999"))
+        self.assertFalse(db.set_status_guarded(jid, "closed", "gh:999"))
+        self.assertFalse(db.mark_applied_guarded(jid, "b", "gh:999"))
+        row = self.client.get(f"/jobs/{jid}").get_json()
+        self.assertEqual((row["status"], row["offer"]), ("discovered", None))
+        self.assertEqual(db.patch_outcome(jid, {"rejected": True}, expected_key="gh:1"), "closed")
+        self.assertIsNone(db.patch_outcome(9999, {"offer": True}))
+
+    def test_inbox_save_keeps_a_callback_date_set_by_the_api(self):
+        jid = _job(1)
+        self.client.post(f"/jobs/{jid}/outcome", headers=JSON,
+                         data={"callback": "1", "callback_at": "2026-12-20"})
+        self.client.post(f"/jobs/{jid}/outcome", headers=BROWSER,
+                         data={"callback": "on", "notes": "screen went well"})
+        row = self.client.get(f"/jobs/{jid}").get_json()
+        self.assertEqual((row["callback_at"], row["notes"]), ("2026-12-20", "screen went well"))
+
+    def test_cleanup_rechecks_eligibility_at_delete_time(self):
+        stale, acted = _job(1), _job(2)
+        ids = [r["id"] for r in db.list_cleanup_candidates()]
+        self.assertEqual(sorted(ids), [stale, acted])
+        # the user records an outcome while cleanup's liveness sweep runs
+        self.client.post(f"/jobs/{acted}/outcome", headers=JSON, data={"notes": "recruiter call"})
+        self.assertEqual(db.delete_cleanup_candidates(ids), 1)
+        self.assertEqual(self.client.get(f"/jobs/{acted}").status_code, 200)
+        self.assertEqual(self.client.get(f"/jobs/{stale}").status_code, 404)
 
     def test_apply_json_and_second_apply_keeps_outcome(self):
         jid = _job(1)

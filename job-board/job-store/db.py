@@ -290,7 +290,9 @@ def list_jobs(*, statuses=None, order="rank_score DESC NULLS LAST",
         params.append(1 if gated else 0)
     if since is not None:
         where.append("j.discovered_at >= ?")
-        params.append(since.strftime("%Y-%m-%d %H:%M:%S"))
+        # isoformat keeps fractional seconds and 4-digit years; for whole
+        # seconds it's the same text as SQLite's CURRENT_TIMESTAMP.
+        params.append(since.isoformat(sep=" "))
     if where:
         sql += " WHERE " + " AND ".join(where)
     sql += f" ORDER BY {order}"
@@ -380,26 +382,77 @@ OUTCOME_FLAGS = ("referral", "callback", "ghosted", "rejected", "offer")
 OUTCOME_FIELDS = OUTCOME_FLAGS + ("callback_at", "notes")
 
 
-def patch_outcome(job_id, fields):
+def patch_outcome(job_id, fields, expected_key=None):
     """Set only the given outcome fields, in one statement, leaving the rest
     as recorded. Unlike upsert_outcome (the inbox form, which sends every
     field), two concurrent patches touching different fields can't erase
-    each other. A rejection also closes the job, in the same transaction."""
+    each other. A rejection also closes the job, in the same transaction.
+
+    With `expected_key`, the write applies only if job `job_id` still has
+    that dedupe key, checked in the same statement that writes. Returns the
+    job's resulting status, or None when nothing was written (no such job,
+    or the id now names a different posting)."""
     cols = [c for c in OUTCOME_FIELDS if c in fields]
     if not cols:
-        return
+        return None
     values = [int(bool(fields[c])) if c in OUTCOME_FLAGS else fields[c] for c in cols]
     names = ", ".join(cols)
     marks = ", ".join("?" for _ in cols)
     updates = ", ".join(f"{c} = excluded.{c}" for c in cols)
+    guard, guard_args = _job_guard(job_id, expected_key)
     with cursor() as conn:
-        conn.execute(
+        # INSERT ... SELECT ... WHERE: the row is written only if the guard
+        # holds at that moment. The first write takes SQLite's write lock,
+        # so nothing can delete or re-key the job before the commit.
+        cur = conn.execute(
             f"INSERT INTO outcomes (job_id, {names}, updated_at) "
-            f"VALUES (?, {marks}, CURRENT_TIMESTAMP) "
+            f"SELECT ?, {marks}, CURRENT_TIMESTAMP WHERE {guard} "
             f"ON CONFLICT(job_id) DO UPDATE SET {updates}, updated_at = CURRENT_TIMESTAMP",
-            [job_id, *values])
+            [job_id, *values, *guard_args])
+        if cur.rowcount == 0:
+            return None
         if fields.get("rejected"):
             conn.execute("UPDATE jobs SET status = 'closed' WHERE id = ?", (job_id,))
+        return conn.execute("SELECT status FROM jobs WHERE id = ?", (job_id,)).fetchone()["status"]
+
+
+def _job_guard(job_id, expected_key):
+    """SQL condition: job `job_id` exists (and has `expected_key`, if given)."""
+    if expected_key is None:
+        return "EXISTS (SELECT 1 FROM jobs WHERE id = ?)", [job_id]
+    return ("EXISTS (SELECT 1 FROM jobs WHERE id = ? AND dedupe_key = ?)",
+            [job_id, expected_key])
+
+
+def set_status_guarded(job_id, status, expected_key=None):
+    """update_status for API callers: one statement, and only if the job (still)
+    has `expected_key`. Returns True if a row was updated."""
+    sql = "UPDATE jobs SET status = ? WHERE id = ?"
+    args = [status, job_id]
+    if expected_key is not None:
+        sql += " AND dedupe_key = ?"
+        args.append(expected_key)
+    with cursor() as conn:
+        return conn.execute(sql, args).rowcount == 1
+
+
+def mark_applied_guarded(job_id, branch, expected_key=None):
+    """mark_applied plus the outcomes row, for API callers: both in one
+    transaction, and only if the job (still) has `expected_key`. Returns True
+    if the job was marked."""
+    sql = ("UPDATE jobs SET status = 'applied', applied_at = CURRENT_TIMESTAMP, "
+           "branch = ? WHERE id = ?")
+    args = [branch, job_id]
+    if expected_key is not None:
+        sql += " AND dedupe_key = ?"
+        args.append(expected_key)
+    with cursor() as conn:
+        if conn.execute(sql, args).rowcount != 1:
+            return False
+        conn.execute(
+            "INSERT INTO outcomes (job_id, updated_at) VALUES (?, CURRENT_TIMESTAMP) "
+            "ON CONFLICT(job_id) DO NOTHING", (job_id,))
+        return True
 
 
 def upsert_outcome(job_id, *, referral=False, callback=False, callback_at=None,
@@ -683,22 +736,39 @@ def set_setting(key, value):
 # Cleanup helpers
 # ---------------------------------------------------------------------------
 
+# A row cleanup may delete: still in the discovery pipeline and with no
+# recorded outcome data. Used both to list candidates and again at delete
+# time, because the liveness sweep between the two can take a while and the
+# user (or an API client) may act on a row in the meantime.
+_CLEANUP_ELIGIBLE = """
+    j.status IN ('discovered', 'ranked')
+    AND NOT EXISTS (
+        SELECT 1 FROM outcomes o WHERE o.job_id = j.id
+          AND (o.callback != 0 OR o.offer != 0 OR o.referral != 0
+               OR o.rejected != 0 OR o.ghosted != 0
+               OR COALESCE(o.notes, '') != '' OR o.callback_at IS NOT NULL))
+"""
+
+
 def list_cleanup_candidates():
     """Rows eligible for stale-cleanup: not applied, not closed, no recorded
     outcome data. Returns id, url, discovered_at."""
     with cursor() as conn:
         return [dict(r) for r in conn.execute(
-            """
-            SELECT j.id, j.url, j.discovered_at
-            FROM jobs j
-            LEFT JOIN outcomes o ON o.job_id = j.id
-            WHERE j.status IN ('discovered', 'ranked')
-              AND (o.job_id IS NULL OR
-                   (o.callback = 0 AND o.offer = 0 AND o.referral = 0
-                    AND o.rejected = 0 AND o.ghosted = 0
-                    AND COALESCE(o.notes, '') = ''))
-            """
+            f"SELECT j.id, j.url, j.discovered_at FROM jobs j WHERE {_CLEANUP_ELIGIBLE}"
         ).fetchall()]
+
+
+def delete_cleanup_candidates(job_ids):
+    """Delete these ids, but only those still eligible for cleanup now."""
+    if not job_ids:
+        return 0
+    placeholders = ",".join(["?"] * len(job_ids))
+    with cursor() as conn:
+        cur = conn.execute(
+            f"DELETE FROM jobs WHERE id IN ({placeholders}) AND id IN "
+            f"(SELECT j.id FROM jobs j WHERE {_CLEANUP_ELIGIBLE})", list(job_ids))
+        return cur.rowcount
 
 
 def delete_jobs(job_ids):
