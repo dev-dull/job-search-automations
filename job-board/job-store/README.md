@@ -107,7 +107,10 @@ Form-encoded. `apply` records the resume-repo branch name; `dismiss` closes the 
 Browsers get a redirect back to the inbox. A request with `Accept: application/json` gets `{"id", "status"}` instead, a 404 for an unknown id, and two extra guarantees:
 
 - `outcome` **patches**: only the fields sent change (`1`/`0` for the flags), in one statement, so a concurrent update to another field isn't erased.
-- `expected_url` (optional, any URL form of the posting): if it doesn't resolve to the row's dedupe key, the write is refused with 409. SQLite can give a deleted row's id to a new posting, so a caller that picked the id earlier can be sure it still means the same posting.
+- `expected_url` (optional, any URL form of the posting): if it doesn't resolve to the row's dedupe key, the write is refused with 409. SQLite can give a deleted row's id to a new posting, so a caller that picked the id earlier can be sure it still means the same posting. Ashby, Lever and Rippling keys keep only the first 8 hex digits of the posting UUID, so when both URLs carry a full UUID it must match too.
+- `apply` refuses (409) a job with a recorded rejection rather than reopen it.
+
+**Don't downgrade the job-store below this release once it has run.** Older versions clear a `callback_at` on any inbox save (the form doesn't send it), and older cleanup deletes rows whose only outcome data is a `callback_at`. Redeploying the newer version can't bring back what they deleted.
 
 ### `POST /admin/rerank` `POST /admin/cleanup`
 

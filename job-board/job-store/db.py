@@ -440,8 +440,11 @@ def mark_applied_guarded(job_id, branch, expected_key=None):
     """mark_applied plus the outcomes row, for API callers: both in one
     transaction, and only if the job (still) has `expected_key`. Returns True
     if the job was marked."""
+    # Never over a recorded rejection: a delayed or retried Apply would put
+    # the job back in the applied list with "rejected" still set.
     sql = ("UPDATE jobs SET status = 'applied', applied_at = CURRENT_TIMESTAMP, "
-           "branch = ? WHERE id = ?")
+           "branch = ? WHERE id = ? AND NOT EXISTS (SELECT 1 FROM outcomes o "
+           "WHERE o.job_id = jobs.id AND o.rejected != 0)")
     args = [branch, job_id]
     if expected_key is not None:
         sql += " AND dedupe_key = ?"
@@ -777,9 +780,11 @@ def delete_cleanup_candidates(rows):
     deleted = 0
     with cursor() as conn:
         for r in rows:
+            # Eligibility correlated to this row (alias j), not a rebuilt
+            # list of every eligible id per delete.
             deleted += conn.execute(
-                f"DELETE FROM jobs WHERE id = ? AND url = ? AND discovered_at IS ? "
-                f"AND id IN (SELECT j.id FROM jobs j WHERE {_CLEANUP_ELIGIBLE})",
+                f"DELETE FROM jobs AS j WHERE j.id = ? AND j.url = ? "
+                f"AND j.discovered_at IS ? AND {_CLEANUP_ELIGIBLE}",
                 (r["id"], r["url"], r["discovered_at"])).rowcount
     return deleted
 
