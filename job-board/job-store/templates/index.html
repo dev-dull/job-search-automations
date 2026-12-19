@@ -51,6 +51,12 @@
         ({{ cleanup_summary.age }} aged out, {{ cleanup_summary.dead }} dead links).
       </div>
     {% endif %}
+    {% if stale_form %}
+      <div class="cleanup-summary">
+        That outcome form came from an older version of this page, so nothing
+        was saved. Reload and save it again.
+      </div>
+    {% endif %}
   </header>
 
   <main>

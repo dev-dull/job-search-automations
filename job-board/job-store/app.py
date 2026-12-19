@@ -378,6 +378,7 @@ def index():
         filter_status=status,
         cleanup_days=cleanup_days,
         cleanup_summary=cleanup_summary,
+        stale_form=request.args.get("stale_form") == "1",
         extension_available=_extension_xpi() is not None,
         total_in_view=total_in_view,
         show_all=show_all,
@@ -677,28 +678,30 @@ def _wants_json():
 
 
 def _api_target(job_id):
-    """For JSON callers: (row, expected_key, None) or (None, None, error).
+    """For JSON callers: (row, pin, None) or (None, None, error).
 
-    `expected_url`, when sent, must resolve to the row's dedupe key. SQLite
-    can hand a deleted row's id to a new posting, so a caller that picked an
-    id earlier (an agent between listing and acting) sends the posting's URL
-    to be sure the write lands on the posting the user chose. This early
-    check gives a clear error; the write itself re-checks the key in the same
-    statement, so the id can't change hands in between."""
+    `expected_url`, when sent, must name this row's posting: same dedupe key
+    and, when both URLs carry one, the same posting UUID. SQLite can hand a
+    deleted row's id to a new posting, so a caller that picked an id earlier
+    (an agent between listing and acting) sends the posting's URL to be sure
+    the write lands on the posting the user chose. The returned pin (the
+    checked row's dedupe key and stored url) goes into the write's own WHERE
+    clause, so the row can't change between this check and the commit."""
     row = db.get_job(job_id) if _valid_id(job_id) else None
     if not row:
         return None, None, (jsonify({"error": "job not found"}), 404)
     expected = (request.form.get("expected_url") or "").strip()
-    key = None
+    pin = None
     if expected:
         key = compute_dedupe_key(canonicalize_url(expected))
-        if key != row["dedupe_key"] or not _same_uuid(expected, row["url"]):
+        if key != row["dedupe_key"] or not _same_posting_uuid(expected, row["url"]):
             return None, None, _changed(job_id, row["url"])
-    return row, key, None
+        pin = (row["dedupe_key"], row["url"])
+    return row, pin, None
 
 
-_UUID_RE = re.compile(_UUID, re.I)
 SQLITE_MAX_ID = 2**63 - 1
+_POSTING_UUID = re.compile(rf"/({_UUID})(?:/|$)", re.I)
 
 
 def _valid_id(job_id):
@@ -706,12 +709,25 @@ def _valid_id(job_id):
     return 0 < job_id <= SQLITE_MAX_ID
 
 
-def _same_uuid(a, b):
+def _posting_uuid(url):
+    """The posting's own UUID: Ashby's `ashby_jid`, else a UUID path segment
+    (Ashby, Lever, Rippling). Never a UUID in some other query parameter,
+    such as a tracking id."""
+    from urllib.parse import parse_qs, urlparse
+    u = urlparse(url or "")
+    jid = (parse_qs(u.query).get("ashby_jid") or [""])[0]
+    if re.fullmatch(_UUID, jid, re.I):
+        return jid.lower()
+    m = _POSTING_UUID.search(u.path or "")
+    return m.group(1).lower() if m else None
+
+
+def _same_posting_uuid(a, b):
     """Ashby, Lever and Rippling dedupe keys keep only the first 8 hex digits
-    of the posting UUID, so two postings can share a key. When both URLs carry
-    a full UUID, they must match too."""
-    ua, ub = _UUID_RE.search(a or ""), _UUID_RE.search(b or "")
-    return not (ua and ub) or ua.group(0).lower() == ub.group(0).lower()
+    of the posting UUID, so two postings can share a key. When both URLs name
+    a posting UUID, they must be the same one."""
+    ua, ub = _posting_uuid(a), _posting_uuid(b)
+    return ua is None or ub is None or ua == ub
 
 
 def _changed(job_id, url=None):
@@ -727,14 +743,14 @@ def _done(job_id, status):
 @app.route("/jobs/<int:job_id>/apply", methods=["POST"])
 def apply_job(job_id):
     if _wants_json():
-        row, key, error = _api_target(job_id)
+        row, pin, error = _api_target(job_id)
         if error:
             return error
         if row["rejected"]:
             return jsonify({"error": f"job {job_id} has a recorded rejection; "
                                      "clear it before marking the job applied"}), 409
         branch = (request.form.get("branch") or "").strip() or _generate_branch_name(dict(row))
-        if not db.mark_applied_guarded(job_id, branch, key):
+        if not db.mark_applied_guarded(job_id, branch, pin):
             # Lost a race: re-keyed, deleted, or rejected since the check above.
             return _changed(job_id)
         return _done(job_id, "applied")
@@ -752,10 +768,10 @@ def dismiss_job(job_id):
     # The browser flow has always redirected even for a missing id; API
     # callers get a real 404 instead of a silent no-op.
     if _wants_json():
-        _, key, error = _api_target(job_id)
+        _, pin, error = _api_target(job_id)
         if error:
             return error
-        if not db.set_status_guarded(job_id, "closed", key):
+        if not db.set_status_guarded(job_id, "closed", pin):
             return _changed(job_id)
         return _done(job_id, "closed")
     db.update_status(job_id, "closed")
@@ -771,7 +787,7 @@ def record_outcome(job_id):
     if _wants_json():
         # API callers patch: only the fields they send change, applied in one
         # statement, so a concurrent update to another field isn't erased.
-        _, key, error = _api_target(job_id)
+        _, pin, error = _api_target(job_id)
         if error:
             return error
         fields = {}
@@ -786,7 +802,7 @@ def record_outcome(job_id):
                 fields[name] = request.form[name].strip() or None
         if not fields:
             return _bad_request("send at least one outcome field")
-        status = db.patch_outcome(job_id, fields, key)
+        status = db.patch_outcome(job_id, fields, pin)
         if status is None:
             return _changed(job_id)
         return _done(job_id, status)
@@ -808,30 +824,10 @@ def record_outcome(job_id):
             db.patch_outcome(job_id, fields)
         return redirect(url_for("index", status="applied"))
 
-    # Older form (no shown_*): it sends every field it shows, so replace.
-    # It doesn't show callback_at (API clients can set it), so the write
-    # leaves the recorded date alone unless the form actually sent one.
-    rejected = bool(request.form.get("rejected"))
-    if "callback_at" in request.form:
-        callback_at = request.form.get("callback_at") or None
-    else:
-        callback_at = db.KEEP
-    db.upsert_outcome(
-        job_id,
-        referral=bool(request.form.get("referral")),
-        callback=bool(request.form.get("callback")),
-        callback_at=callback_at,
-        ghosted=bool(request.form.get("ghosted")),
-        rejected=rejected,
-        offer=bool(request.form.get("offer")),
-        notes=(request.form.get("notes") or "").strip(),
-    )
-    # A rejection is a terminal state; auto-close so it leaves the applied
-    # list without the user having to click Dismiss separately. The outcome
-    # row stays intact (cascade-protected), so historical stats are kept.
-    if rejected:
-        db.update_status(job_id, "closed")
-    return redirect(url_for("index", status="applied"))
+    # No shown_*: the page was rendered by a job-store from before this
+    # release. Replacing every field from it could erase what an API client
+    # recorded since (a rejection, notes), so ask for a reload instead.
+    return redirect(url_for("index", status="applied", stale_form=1))
 
 
 CLEANUP_DAYS_KEY = "cleanup_days_threshold"

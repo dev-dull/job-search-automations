@@ -382,16 +382,16 @@ OUTCOME_FLAGS = ("referral", "callback", "ghosted", "rejected", "offer")
 OUTCOME_FIELDS = OUTCOME_FLAGS + ("callback_at", "notes")
 
 
-def patch_outcome(job_id, fields, expected_key=None):
+def patch_outcome(job_id, fields, pin=None):
     """Set only the given outcome fields, in one statement, leaving the rest
     as recorded. Unlike upsert_outcome (the inbox form, which sends every
     field), two concurrent patches touching different fields can't erase
     each other. A rejection also closes the job, in the same transaction.
 
-    With `expected_key`, the write applies only if job `job_id` still has
-    that dedupe key, checked in the same statement that writes. Returns the
-    job's resulting status, or None when nothing was written (no such job,
-    or the id now names a different posting)."""
+    With `pin` (the (dedupe_key, url) the caller checked), the write applies
+    only if job `job_id` is still that exact row, checked in the same
+    statement that writes. Returns the job's resulting status, or None when
+    nothing was written (no such job, or the id now names another posting)."""
     cols = [c for c in OUTCOME_FIELDS if c in fields]
     if not cols:
         return None
@@ -399,7 +399,7 @@ def patch_outcome(job_id, fields, expected_key=None):
     names = ", ".join(cols)
     marks = ", ".join("?" for _ in cols)
     updates = ", ".join(f"{c} = excluded.{c}" for c in cols)
-    guard, guard_args = _job_guard(job_id, expected_key)
+    guard, guard_args = _job_guard(job_id, pin)
     with cursor() as conn:
         # INSERT ... SELECT ... WHERE: the row is written only if the guard
         # holds at that moment. The first write takes SQLite's write lock,
@@ -416,39 +416,46 @@ def patch_outcome(job_id, fields, expected_key=None):
         return conn.execute("SELECT status FROM jobs WHERE id = ?", (job_id,)).fetchone()["status"]
 
 
-def _job_guard(job_id, expected_key):
-    """SQL condition: job `job_id` exists (and has `expected_key`, if given)."""
-    if expected_key is None:
+def _job_guard(job_id, pin):
+    """SQL condition: job `job_id` exists and, with `pin`, is still the row
+    that was checked: same dedupe key and same stored url. The url pins the
+    exact posting (it's UNIQUE), where the key alone can be shared by two
+    postings whose UUIDs start alike (Ashby/Lever/Rippling keys are
+    truncated) and an id can be reused after a delete."""
+    if pin is None:
         return "EXISTS (SELECT 1 FROM jobs WHERE id = ?)", [job_id]
-    return ("EXISTS (SELECT 1 FROM jobs WHERE id = ? AND dedupe_key = ?)",
-            [job_id, expected_key])
+    key, url = pin
+    return ("EXISTS (SELECT 1 FROM jobs WHERE id = ? AND dedupe_key = ? AND url = ?)",
+            [job_id, key, url])
 
 
-def set_status_guarded(job_id, status, expected_key=None):
-    """update_status for API callers: one statement, and only if the job (still)
-    has `expected_key`. Returns True if a row was updated."""
-    sql = "UPDATE jobs SET status = ? WHERE id = ?"
-    args = [status, job_id]
-    if expected_key is not None:
-        sql += " AND dedupe_key = ?"
-        args.append(expected_key)
+def _pin_sql(pin):
+    """WHERE suffix + args binding an UPDATE on jobs to the checked row."""
+    if pin is None:
+        return "", []
+    return " AND dedupe_key = ? AND url = ?", list(pin)
+
+
+def set_status_guarded(job_id, status, pin=None):
+    """update_status for API callers: one statement, and only if the job is
+    still the row the caller checked (`pin`). Returns True if updated."""
+    extra, extra_args = _pin_sql(pin)
     with cursor() as conn:
-        return conn.execute(sql, args).rowcount == 1
+        return conn.execute(f"UPDATE jobs SET status = ? WHERE id = ?{extra}",
+                            [status, job_id, *extra_args]).rowcount == 1
 
 
-def mark_applied_guarded(job_id, branch, expected_key=None):
+def mark_applied_guarded(job_id, branch, pin=None):
     """mark_applied plus the outcomes row, for API callers: both in one
-    transaction, and only if the job (still) has `expected_key`. Returns True
-    if the job was marked."""
+    transaction, and only if the job is still the row the caller checked
+    (`pin`). Returns True if the job was marked."""
+    extra, extra_args = _pin_sql(pin)
     # Never over a recorded rejection: a delayed or retried Apply would put
     # the job back in the applied list with "rejected" still set.
     sql = ("UPDATE jobs SET status = 'applied', applied_at = CURRENT_TIMESTAMP, "
            "branch = ? WHERE id = ? AND NOT EXISTS (SELECT 1 FROM outcomes o "
-           "WHERE o.job_id = jobs.id AND o.rejected != 0)")
-    args = [branch, job_id]
-    if expected_key is not None:
-        sql += " AND dedupe_key = ?"
-        args.append(expected_key)
+           f"WHERE o.job_id = jobs.id AND o.rejected != 0){extra}")
+    args = [branch, job_id, *extra_args]
     with cursor() as conn:
         if conn.execute(sql, args).rowcount != 1:
             return False
