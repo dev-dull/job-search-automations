@@ -268,6 +268,32 @@ class JobsApiTest(unittest.TestCase):
         db.upsert_outcome(jid, callback=True, callback_at=None)  # an explicit clear still clears
         self.assertIsNone(self.client.get(f"/jobs/{jid}").get_json()["callback_at"])
 
+    def test_stale_inbox_form_does_not_undo_an_api_rejection(self):
+        jid = _job(1)
+        self.client.post(f"/jobs/{jid}/apply", headers=JSON)
+        # the inbox renders the outcome form (nothing recorded yet)...
+        page = self.client.get("/?status=applied").get_data(as_text=True)
+        self.assertIn('name="shown_rejected" value="0"', page)
+        # ...an MCP client records a rejection...
+        self.client.post(f"/jobs/{jid}/outcome", headers=JSON, data={"rejected": "1"})
+        # ...and the user submits the open form, having only ticked callback.
+        self.client.post(f"/jobs/{jid}/outcome", headers=BROWSER, data={
+            "shown": "1", "shown_referral": "0", "shown_callback": "0",
+            "shown_ghosted": "0", "shown_rejected": "0", "shown_offer": "0",
+            "shown_notes": "", "callback": "on", "notes": ""})
+        row = self.client.get(f"/jobs/{jid}").get_json()
+        self.assertEqual((row["rejected"], row["callback"], row["status"]), (1, 1, "closed"))
+
+    def test_inbox_form_can_still_untick_and_edit_notes(self):
+        jid = _job(1)
+        self.client.post(f"/jobs/{jid}/outcome", headers=JSON, data={"referral": "1", "notes": "a"})
+        self.client.post(f"/jobs/{jid}/outcome", headers=BROWSER, data={
+            "shown": "1", "shown_referral": "1", "shown_callback": "0",
+            "shown_ghosted": "0", "shown_rejected": "0", "shown_offer": "0",
+            "shown_notes": "a", "notes": "b"})
+        row = self.client.get(f"/jobs/{jid}").get_json()
+        self.assertEqual((row["referral"], row["notes"]), (0, "b"))
+
     def test_apply_json_and_second_apply_keeps_outcome(self):
         jid = _job(1)
         resp = self.client.post(f"/jobs/{jid}/apply", headers=JSON)
