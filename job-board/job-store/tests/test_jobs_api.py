@@ -196,12 +196,16 @@ class JobsApiTest(unittest.TestCase):
         self.assertEqual(self.client.post(f"/jobs/{jid}/outcome", headers=JSON,
                                           data={}).status_code, 400)
 
-    def test_browser_outcome_form_still_replaces_everything(self):
+    def test_outcome_save_from_an_old_page_is_refused(self):
         jid = _job(1)
-        self.client.post(f"/jobs/{jid}/outcome", headers=JSON, data={"referral": "1"})
-        self.client.post(f"/jobs/{jid}/outcome", headers=BROWSER, data={"callback": "on"})
+        self.client.post(f"/jobs/{jid}/outcome", headers=JSON, data={"rejected": "1", "notes": "n"})
+        # a tab rendered before this release: no shown_* fields
+        resp = self.client.post(f"/jobs/{jid}/outcome", headers=BROWSER, data={"callback": "on"})
+        self.assertEqual(resp.status_code, 302)
+        self.assertIn("stale_form=1", resp.headers["Location"])
         row = self.client.get(f"/jobs/{jid}").get_json()
-        self.assertEqual((row["referral"], row["callback"]), (0, 1))
+        self.assertEqual((row["rejected"], row["notes"], row["callback"]), (1, "n", 0))
+        self.assertIn("older version of this page", self.client.get("/?stale_form=1").get_data(as_text=True))
 
     def test_expected_url_guards_every_write(self):
         jid = _job(1)
@@ -222,20 +226,24 @@ class JobsApiTest(unittest.TestCase):
         # The id now names a different posting by the time the write runs:
         # what _api_target saw no longer holds, and nothing may be written.
         jid = _job(1)
-        self.assertIsNone(db.patch_outcome(jid, {"offer": True}, expected_key="gh:999"))
-        self.assertFalse(db.set_status_guarded(jid, "closed", "gh:999"))
-        self.assertFalse(db.mark_applied_guarded(jid, "b", "gh:999"))
+        url = "https://boards.greenhouse.io/acme/jobs/1"
+        for pin in (("gh:999", url), ("gh:1", "https://boards.greenhouse.io/acme/jobs/1?x")):
+            self.assertIsNone(db.patch_outcome(jid, {"offer": True}, pin=pin))
+            self.assertFalse(db.set_status_guarded(jid, "closed", pin))
+            self.assertFalse(db.mark_applied_guarded(jid, "b", pin))
         row = self.client.get(f"/jobs/{jid}").get_json()
         self.assertEqual((row["status"], row["offer"]), ("discovered", None))
-        self.assertEqual(db.patch_outcome(jid, {"rejected": True}, expected_key="gh:1"), "closed")
+        self.assertEqual(db.patch_outcome(jid, {"rejected": True}, pin=("gh:1", url)), "closed")
         self.assertIsNone(db.patch_outcome(9999, {"offer": True}))
 
     def test_inbox_save_keeps_a_callback_date_set_by_the_api(self):
         jid = _job(1)
         self.client.post(f"/jobs/{jid}/outcome", headers=JSON,
                          data={"callback": "1", "callback_at": "2026-12-20"})
-        self.client.post(f"/jobs/{jid}/outcome", headers=BROWSER,
-                         data={"callback": "on", "notes": "screen went well"})
+        self.client.post(f"/jobs/{jid}/outcome", headers=BROWSER, data={
+            "shown": "1", "shown_referral": "0", "shown_callback": "1",
+            "shown_ghosted": "0", "shown_rejected": "0", "shown_offer": "0",
+            "shown_notes": "", "callback": "on", "notes": "screen went well"})
         row = self.client.get(f"/jobs/{jid}").get_json()
         self.assertEqual((row["callback_at"], row["notes"]), ("2026-12-20", "screen went well"))
 
@@ -315,6 +323,35 @@ class JobsApiTest(unittest.TestCase):
         self.assertEqual(resp.status_code, 409)
         resp = self.client.post(f"/jobs/{jid}/dismiss", headers=JSON, data={"expected_url": u1})
         self.assertEqual(resp.status_code, 200)
+
+    def test_tracking_uuids_are_not_the_posting_uuid(self):
+        uuid_a = "1234abcd-1111-2222-3333-444455556666"
+        uuid_b = "99999999-8888-7777-6666-555544443333"
+        stored = f"https://jobs.ashbyhq.com/acme/{uuid_a}"
+        jid = db.upsert_job(url=stored, company="Acme", title="Role", description="d" * 200,
+                            ats_platform="ashby", posted_at=None, discovered_by="test",
+                            fit_score=70, analysis_json="{}")
+        wrapper = f"https://acme.example/careers?utm_source={uuid_b}&ashby_jid={uuid_a}"
+        resp = self.client.post(f"/jobs/{jid}/dismiss", headers=JSON, data={"expected_url": wrapper})
+        self.assertEqual(resp.status_code, 200, resp.get_json())
+
+    def test_write_is_pinned_to_the_checked_row(self):
+        # Two postings share a truncated key; the checked row is deleted and
+        # its id reused by the other before the write commits.
+        u1 = "https://jobs.lever.co/acme/1234abcd-1111-2222-3333-444455556666"
+        u2 = "https://jobs.lever.co/acme/1234abcd-9999-8888-7777-666655554444"
+        mk = lambda u: db.upsert_job(url=u, company="Acme", title="Role", description="d" * 200,
+                                     ats_platform="lever", posted_at=None, discovered_by="test",
+                                     fit_score=70, analysis_json="{}")
+        jid = mk(u1)
+        pin = (db.get_job(jid)["dedupe_key"], u1)
+        with db.cursor() as conn:
+            conn.execute("DELETE FROM jobs WHERE id = ?", (jid,))
+        self.assertEqual(mk(u2), jid)              # same id, same truncated key
+        self.assertFalse(db.set_status_guarded(jid, "closed", pin))
+        self.assertIsNone(db.patch_outcome(jid, {"offer": True}, pin=pin))
+        self.assertFalse(db.mark_applied_guarded(jid, "b", pin))
+        self.assertEqual(db.get_job(jid)["status"], "discovered")
 
     def test_apply_refuses_over_a_recorded_rejection(self):
         jid = _job(1)
