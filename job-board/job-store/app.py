@@ -676,6 +676,26 @@ def _wants_json():
     return request.accept_mimetypes.best == "application/json"
 
 
+def _api_target(job_id):
+    """For JSON callers: (row, None), or (None, error response).
+
+    `expected_url`, when sent, must resolve to the row's dedupe key. SQLite
+    can hand a deleted row's id to a new posting, so a caller that picked an
+    id earlier (an agent between listing and acting) sends the posting's URL
+    to be sure the write still lands on the posting the user chose."""
+    row = db.get_job(job_id)
+    if not row:
+        return None, (jsonify({"error": "job not found"}), 404)
+    expected = (request.form.get("expected_url") or "").strip()
+    if expected:
+        key = compute_dedupe_key(canonicalize_url(expected))
+        if key != row["dedupe_key"]:
+            return None, (jsonify({
+                "error": f"job {job_id} is a different posting than expected_url",
+                "url": row["url"]}), 409)
+    return row, None
+
+
 def _action_result(job_id, redirect_to):
     """JSON for API callers, the usual redirect for the browser."""
     if _wants_json():
@@ -684,17 +704,16 @@ def _action_result(job_id, redirect_to):
     return redirect(redirect_to)
 
 
-# ---------------------------------------------------------------------------
-# Routes — actions (form-encoded, redirect back to /)
-# ---------------------------------------------------------------------------
-
 @app.route("/jobs/<int:job_id>/apply", methods=["POST"])
 def apply_job(job_id):
-    row = db.get_job(job_id)
-    if not row:
-        if _wants_json():
-            return jsonify({"error": "job not found"}), 404
-        abort(404)
+    if _wants_json():
+        row, error = _api_target(job_id)
+        if error:
+            return error
+    else:
+        row = db.get_job(job_id)
+        if not row:
+            abort(404)
     branch = (request.form.get("branch") or "").strip() or _generate_branch_name(dict(row))
     db.mark_applied(job_id, branch)
     db.ensure_outcome(job_id)  # create the outcomes row without wiping one
@@ -705,16 +724,42 @@ def apply_job(job_id):
 def dismiss_job(job_id):
     # The browser flow has always redirected even for a missing id; API
     # callers get a real 404 instead of a silent no-op.
-    if _wants_json() and not db.get_job(job_id):
-        return jsonify({"error": "job not found"}), 404
+    if _wants_json():
+        _, error = _api_target(job_id)
+        if error:
+            return error
     db.update_status(job_id, "closed")
     return _action_result(job_id, url_for("index", status=request.args.get("status", "open")))
 
 
+_TRUE = {"1", "true", "on", "yes"}
+_FALSE = {"0", "false", "off", "no", ""}
+
+
 @app.route("/jobs/<int:job_id>/outcome", methods=["POST"])
 def record_outcome(job_id):
-    if _wants_json() and not db.get_job(job_id):
-        return jsonify({"error": "job not found"}), 404
+    if _wants_json():
+        # API callers patch: only the fields they send change, applied in one
+        # statement, so a concurrent update to another field isn't erased.
+        _, error = _api_target(job_id)
+        if error:
+            return error
+        fields = {}
+        for name in db.OUTCOME_FLAGS:
+            if name in request.form:
+                raw = request.form[name].strip().lower()
+                if raw not in _TRUE | _FALSE:
+                    return _bad_request(f"{name} must be 1 or 0")
+                fields[name] = raw in _TRUE
+        for name in ("callback_at", "notes"):
+            if name in request.form:
+                fields[name] = request.form[name].strip() or None
+        if not fields:
+            return _bad_request("send at least one outcome field")
+        db.patch_outcome(job_id, fields)
+        return _action_result(job_id, None)
+
+    # The inbox form sends every field, so it replaces the whole outcome.
     rejected = bool(request.form.get("rejected"))
     db.upsert_outcome(
         job_id,
@@ -731,7 +776,7 @@ def record_outcome(job_id):
     # row stays intact (cascade-protected), so historical stats are kept.
     if rejected:
         db.update_status(job_id, "closed")
-    return _action_result(job_id, url_for("index", status="applied"))
+    return redirect(url_for("index", status="applied"))
 
 
 CLEANUP_DAYS_KEY = "cleanup_days_threshold"

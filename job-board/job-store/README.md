@@ -104,7 +104,10 @@ Whether the board already holds this posting, matched by dedupe key (computed se
 
 Form-encoded. `apply` records the resume-repo branch name; `dismiss` closes the row; `outcome` records `referral`, `callback`, `ghosted`, `rejected`, `offer`, `notes` (it replaces every outcome field, so send them all). Marking `rejected` also auto-closes the row.
 
-Browsers get a redirect back to the inbox. A request with `Accept: application/json` gets `{"id", "status"}` instead, and a 404 for an unknown id.
+Browsers get a redirect back to the inbox. A request with `Accept: application/json` gets `{"id", "status"}` instead, a 404 for an unknown id, and two extra guarantees:
+
+- `outcome` **patches**: only the fields sent change (`1`/`0` for the flags), in one statement, so a concurrent update to another field isn't erased.
+- `expected_url` (optional, any URL form of the posting): if it doesn't resolve to the row's dedupe key, the write is refused with 409. SQLite can give a deleted row's id to a new posting, so a caller that picked the id earlier can be sure it still means the same posting.
 
 ### `POST /admin/rerank` `POST /admin/cleanup`
 
