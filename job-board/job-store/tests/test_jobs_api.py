@@ -205,7 +205,7 @@ class JobsApiTest(unittest.TestCase):
         self.assertIn("stale_form=1", resp.headers["Location"])
         row = self.client.get(f"/jobs/{jid}").get_json()
         self.assertEqual((row["rejected"], row["notes"], row["callback"]), (1, "n", 0))
-        self.assertIn("older version of this page", self.client.get("/?stale_form=1").get_data(as_text=True))
+        self.assertIn("Nothing was saved", self.client.get("/?stale_form=1").get_data(as_text=True))
 
     def test_expected_url_guards_every_write(self):
         jid = _job(1)
@@ -334,6 +334,39 @@ class JobsApiTest(unittest.TestCase):
         wrapper = f"https://acme.example/careers?utm_source={uuid_b}&ashby_jid={uuid_a}"
         resp = self.client.post(f"/jobs/{jid}/dismiss", headers=JSON, data={"expected_url": wrapper})
         self.assertEqual(resp.status_code, 200, resp.get_json())
+
+    def test_uuids_are_compared_only_for_truncated_keys(self):
+        jid = _job(7)
+        a = "https://acme.example/careers/1234abcd-1111-2222-3333-444455556666?gh_jid=7"
+        b = "https://acme.example/jobs/99999999-8888-7777-6666-555544443333?gh_jid=7"
+        for url in (a, b):
+            resp = self.client.post(f"/jobs/{jid}/outcome", headers=JSON,
+                                    data={"notes": "x", "expected_url": url})
+            self.assertEqual(resp.status_code, 200, url)
+
+    def test_unparseable_stored_url_does_not_crash_the_guard(self):
+        odd = "https://[example.com/job"
+        jid = db.upsert_job(url=odd, company="Acme", title="Role", description="d" * 200,
+                            ats_platform=None, posted_at=None, discovered_by="test",
+                            fit_score=70, analysis_json="{}")
+        resp = self.client.post(f"/jobs/{jid}/dismiss", headers=JSON, data={"expected_url": odd})
+        self.assertEqual(resp.status_code, 200)
+
+    def test_apply_losing_to_a_rejection_says_so(self):
+        jid = _job(1)
+        url = "https://boards.greenhouse.io/acme/jobs/1"
+        real = db.mark_applied_guarded
+        def reject_first(job_id, branch, pin=None):
+            # the rejection commits between the handler's check and its write
+            db.patch_outcome(job_id, {"rejected": True})
+            return real(job_id, branch, pin)
+        db.mark_applied_guarded = reject_first
+        try:
+            resp = self.client.post(f"/jobs/{jid}/apply", headers=JSON, data={"expected_url": url})
+        finally:
+            db.mark_applied_guarded = real
+        self.assertEqual(resp.status_code, 409)
+        self.assertIn("rejection", resp.get_json()["error"])
 
     def test_write_is_pinned_to_the_checked_row(self):
         # Two postings share a truncated key; the checked row is deleted and

@@ -102,12 +102,16 @@ Whether the board already holds this posting, matched by dedupe key (computed se
 
 ### `POST /jobs/<id>/{apply,dismiss,outcome}`
 
-Form-encoded. `apply` records the resume-repo branch name; `dismiss` closes the row; `outcome` records `referral`, `callback`, `ghosted`, `rejected`, `offer`, `notes` (it replaces every outcome field, so send them all). Marking `rejected` also auto-closes the row.
+Form-encoded. `apply` records the resume-repo branch name; `dismiss` closes the row; `outcome` records `referral`, `callback`, `callback_at`, `ghosted`, `rejected`, `offer`, `notes`. Marking `rejected` also auto-closes the row.
 
-Browsers get a redirect back to the inbox. A request with `Accept: application/json` gets `{"id", "status"}` instead, a 404 for an unknown id, and two extra guarantees:
+**Scripts and other non-browser callers must send `Accept: application/json`.** They get `{"id", "status"}`, a 404 for an unknown id, and a 4xx with a JSON `error` for anything refused, instead of a redirect that looks the same whether or not anything was saved.
 
-- `outcome` **patches**: only the fields sent change (`1`/`0` for the flags), in one statement, so a concurrent update to another field isn't erased.
-- `expected_url` (optional, any URL form of the posting): if it doesn't resolve to the row's dedupe key, the write is refused with 409. SQLite can give a deleted row's id to a new posting, so a caller that picked the id earlier can be sure it still means the same posting. Ashby, Lever and Rippling keys keep only the first 8 hex digits of the posting UUID, so when both URLs carry a full UUID it must match too.
+**`outcome` changed in this release.** Without `Accept: application/json`, the route now saves only forms rendered by the current inbox (they carry `shown_*` fields), and only the fields the user changed. Any other form post, including a script that sends every field the way the old contract described, saves **nothing** and is redirected to the inbox with `stale_form=1`. Callers that relied on the old full-replace behaviour should switch to the JSON form below.
+
+With `Accept: application/json`:
+
+- `outcome` **patches**: only the fields sent change (`1`/`0` for the flags, text for `callback_at`/`notes`), in one statement, so a concurrent update to another field isn't erased.
+- `expected_url` (optional, any URL form of the posting): if it doesn't resolve to the row's dedupe key, the write is refused with 409. SQLite can give a deleted row's id to a new posting, so a caller that picked the id earlier can be sure it still means the same posting. Ashby, Lever and Rippling keys keep only the first 8 hex digits of the posting UUID, so for those, when both URLs name a posting UUID (`ashby_jid` or a UUID path segment), it must match too. The write itself is pinned to the checked row's key and stored URL.
 - `apply` refuses (409) a job with a recorded rejection rather than reopen it.
 
 **Don't downgrade the job-store below this release once it has run.** Older versions clear a `callback_at` on any inbox save (the form doesn't send it), and older cleanup deletes rows whose only outcome data is a `callback_at`. Redeploying the newer version can't bring back what they deleted.

@@ -694,7 +694,7 @@ def _api_target(job_id):
     pin = None
     if expected:
         key = compute_dedupe_key(canonicalize_url(expected))
-        if key != row["dedupe_key"] or not _same_posting_uuid(expected, row["url"]):
+        if key != row["dedupe_key"] or not _same_posting_uuid(expected, row["url"], key):
             return None, None, _changed(job_id, row["url"])
         pin = (row["dedupe_key"], row["url"])
     return row, pin, None
@@ -712,20 +712,32 @@ def _valid_id(job_id):
 def _posting_uuid(url):
     """The posting's own UUID: Ashby's `ashby_jid`, else a UUID path segment
     (Ashby, Lever, Rippling). Never a UUID in some other query parameter,
-    such as a tracking id."""
+    such as a tracking id. None when there isn't one, or the URL won't
+    parse (pre-scored POSTs can store URLs urlparse rejects)."""
     from urllib.parse import parse_qs, urlparse
-    u = urlparse(url or "")
-    jid = (parse_qs(u.query).get("ashby_jid") or [""])[0]
+    try:
+        u = urlparse(url or "")
+        jid = (parse_qs(u.query).get("ashby_jid") or [""])[0]
+    except ValueError:
+        return None
     if re.fullmatch(_UUID, jid, re.I):
         return jid.lower()
     m = _POSTING_UUID.search(u.path or "")
     return m.group(1).lower() if m else None
 
 
-def _same_posting_uuid(a, b):
-    """Ashby, Lever and Rippling dedupe keys keep only the first 8 hex digits
-    of the posting UUID, so two postings can share a key. When both URLs name
-    a posting UUID, they must be the same one."""
+# Providers whose dedupe key keeps only the first 8 hex digits of the posting
+# UUID (urls.compute_dedupe_key), so two postings can share a key.
+_TRUNCATED_UUID_KEYS = ("ashby:", "lever:", "rippling:")
+
+
+def _same_posting_uuid(a, b, key):
+    """For truncated-UUID keys, the posting UUIDs must match when both URLs
+    name one. Other keys (gh:<id>, wd:..., ...) already identify the posting
+    in full, and their URLs may carry unrelated UUIDs, so they aren't compared.
+    An exact match with the stored URL is always the same posting."""
+    if a == b or not (key or "").startswith(_TRUNCATED_UUID_KEYS):
+        return True
     ua, ub = _posting_uuid(a), _posting_uuid(b)
     return ua is None or ub is None or ua == ub
 
@@ -751,7 +763,11 @@ def apply_job(job_id):
                                      "clear it before marking the job applied"}), 409
         branch = (request.form.get("branch") or "").strip() or _generate_branch_name(dict(row))
         if not db.mark_applied_guarded(job_id, branch, pin):
-            # Lost a race: re-keyed, deleted, or rejected since the check above.
+            # Lost a race since the check above: say which one.
+            now = db.get_job(job_id)
+            if now and now["rejected"] and (pin is None or now["url"] == pin[1]):
+                return jsonify({"error": f"job {job_id} has a recorded rejection; "
+                                         "clear it before marking the job applied"}), 409
             return _changed(job_id)
         return _done(job_id, "applied")
     row = db.get_job(job_id)
