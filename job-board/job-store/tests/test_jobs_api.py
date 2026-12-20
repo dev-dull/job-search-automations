@@ -520,6 +520,29 @@ class JobsApiTest(unittest.TestCase):
         self.assertEqual(resp.status_code, 422)
         self.assertEqual((calls, fetched), ([], []))
 
+    def test_strict_submission_url_shape_checks(self):
+        calls = self._fake_scorer()
+        fetched = self._fake_fetcher()
+        for url in ("https://[boards.greenhouse.io/acme/jobs/710",     # doesn't parse
+                    "https://boards.greenhouse.io:443/acme/jobs/710",  # port
+                    "https://u@boards.greenhouse.io/acme/jobs/710"):   # user info
+            resp = self.client.post("/jobs/score", json={"url": url, "strict": True})
+            self.assertEqual(resp.status_code, 422, url)
+            self.assertIs(resp.get_json()["scored"], False)
+        self.assertEqual((calls, fetched), ([], []))
+        ok = self.client.post("/jobs/score", json={
+            "url": "https://boards.greenhouse.io/acme/jobs/710", "strict": True})
+        self.assertEqual(ok.status_code, 200)
+
+    def test_a_url_shape_refusal_from_the_adapter_is_not_fetched(self):
+        import adapters
+        self._fake_scorer()
+        self._fake_fetcher(error=adapters.NotAPostingURL("no board"))
+        resp = self.client.post("/jobs/score", json={
+            "url": "https://boards.greenhouse.io/embed/job_app?token=711", "strict": True})
+        self.assertEqual(resp.status_code, 422)
+        self.assertIs(resp.get_json()["fetched"], False)
+
     def test_strict_submission_whose_ids_disagree_is_refused(self):
         # path says posting 111, gh_jid (which the key uses) says 222
         calls = self._fake_scorer()

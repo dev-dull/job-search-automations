@@ -423,6 +423,19 @@ class SubmitPostingTest(unittest.TestCase):
         self.assertEqual((out["candidate_strengths"], out["candidate_deficiencies"],
                           out["desirability_score"]), (["Go"], ["Rust"], 60))
 
+    def test_a_cached_legacy_analysis_keeps_its_reasoning(self):
+        self.build()
+        FakeClient.seen_answer = {"seen": True, "id": 1, "scored": True, "row_url": None, "api": 2}
+        self.client.job = dict(self.client.job, analysis_json=json.dumps(
+            {"summary": "old-style summary", "strengths": ["Go"], "gaps": ["Rust"]}))
+        try:
+            result, _, _ = self.submit()
+        finally:
+            FakeClient.seen_answer = {"seen": False, "row_url": None, "api": 2}
+        out = result.structured_content
+        self.assertEqual((out["summary"], out["strengths"], out["gaps"]),
+                         ("old-style summary", ["Go"], ["Rust"]))
+
     def test_a_502_that_doesnt_say_keeps_its_slot(self):
         # "scoring failed" may have been billed: keep the slot.
         self.build(per_day=2)

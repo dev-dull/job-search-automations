@@ -81,6 +81,8 @@ def _row(job: dict) -> dict:
 # their quoted evidence.
 _OPINION_FIELDS = ("candidate_explanation", "candidate_strengths",
                    "candidate_deficiencies", "candidate_strong_matches",
+                   # older analyses (before the candidate_* names)
+                   "summary", "strengths", "gaps",
                    "required_qualification_misses", "career_growth_score",
                    "desirability_explanation", "pace_signals")
 

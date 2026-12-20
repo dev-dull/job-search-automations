@@ -121,7 +121,10 @@ def posting_dead(public_url: str) -> bool | None:
     try:
         detail = _http_json(_detail_url(host, site, ext), method="GET")
     except urllib.error.HTTPError as e:
-        return True if e.code in (403, 404) else None
+        # Only Workday's own removal answers (404/410, or 403 with errorCode
+        # S22) mean dead; any other 403 is the host refusing us, and calling
+        # that dead would let cleanup delete a live, already-scored posting.
+        return True if _posting_removed(e) else None
     except Exception:
         return None
     if isinstance(detail, dict) and detail.get("jobPostingInfo"):
@@ -410,7 +413,7 @@ def fetch_posting(url: str) -> dict[str, Any]:
         host, site, ext = parse_public_url(url)
     except ValueError as err:
         raise NotAPostingURL(str(err)) from None
-    _space_out(host)
+    _space_out((urllib.parse.urlsplit(url).hostname or host).lower())
     try:
         detail = _http_json(_detail_url(host, site, ext), method="GET")
     except Exception as err:

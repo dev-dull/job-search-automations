@@ -483,7 +483,10 @@ def _fetch_listing(url):
     except adapters.PostingGone as err:
         return refuse({"error": f"the posting isn't listed any more: {err}", "gone": True}, 422)
     except adapters.NotAPostingURL as err:
-        return refuse({"error": f"{err}; submit the posting's own page URL"}, 422)
+        # Raised from the URL's shape, before any request: nothing was
+        # fetched, so the MCP server can give back its hourly slot too.
+        return None, (jsonify({"error": f"{err}; submit the posting's own page URL",
+                               "scored": False, "fetched": False}), 422)
     except Exception as err:  # noqa: BLE001 - any fetch failure is "try later"
         if hasattr(err, "close"):
             err.close()   # an HTTPError holds the response's socket
@@ -622,9 +625,19 @@ def score_job():
         # The job-store fetches this URL and stores what comes back under the
         # posting's identity: plain http would let anyone on the path supply
         # the listing.
-        if urllib.parse.urlsplit(url).scheme != "https":
+        try:
+            parts = urllib.parse.urlsplit(url)
+            host = parts.hostname
+        except ValueError:
+            return jsonify({"error": "this URL doesn't parse", "scored": False}), 422
+        if parts.scheme != "https":
             return jsonify({"error": "submit the posting's https:// URL",
                             "scored": False}), 422
+        # A port or user info would give the same posting a second dedupe key
+        # (keys keep the netloc), so a stored posting would be scored again.
+        if not host or parts.netloc.lower() != host:
+            return jsonify({"error": "submit the posting's URL without a port or user "
+                                     "name", "scored": False}), 422
         # Only a recognised ATS posting: a plain URL would be stored and later
         # fetched by the cleanup liveness sweep from this network, so a
         # strict submitter mustn't be able to choose arbitrary destinations.
