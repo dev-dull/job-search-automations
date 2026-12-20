@@ -372,7 +372,8 @@ def update_status(job_id, status):
         conn.execute("UPDATE jobs SET status = ? WHERE id = ?", (status, job_id))
 
 
-def update_rank_score(job_id, rank_score, status=None, dedupe_key=None, url=None):
+def update_rank_score(job_id, rank_score, status=None, dedupe_key=None, url=None,
+                      posting_url=None):
     """Update rank (and optionally status). The status write only applies to
     rows still in the discovery pipeline (discovered/ranked): a re-score of a
     job the user already acted on must never demote `applied` back to `ranked`
@@ -381,14 +382,28 @@ def update_rank_score(job_id, rank_score, status=None, dedupe_key=None, url=None
 
     With `dedupe_key`, the write applies only if the row still has that key:
     a rank computed for a posting must not land on a different posting that
-    took over its id after cleanup removed it. Returns the row's status after
-    the write (truthy), or None if no row was updated."""
+    took over its id after cleanup removed it. With `posting_url`, the row must
+    also still be that same posting (same key and, for truncated
+    Ashby/Lever/Rippling keys, the same full posting UUID), checked and
+    written in one transaction: a key match alone can't tell two postings
+    under a truncated key apart. Returns the row's status after the write
+    (truthy), or None if no row was updated."""
+    from urls import compute_dedupe_key, same_posting
     pin, pin_args = "", []
     if dedupe_key is not None:
         pin, pin_args = pin + " AND dedupe_key = ?", pin_args + [dedupe_key]
     if url is not None:
         pin, pin_args = pin + " AND url = ?", pin_args + [url]
     with cursor() as conn:
+        if posting_url is not None:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT url, dedupe_key FROM jobs WHERE id = ?",
+                               (job_id,)).fetchone()
+            key = compute_dedupe_key(posting_url)
+            if (not row or row["dedupe_key"] != key
+                    or not same_posting(posting_url, row["url"], key)):
+                return None
+            pin, pin_args = pin + " AND url = ?", pin_args + [row["url"]]
         if status is not None:
             cur = conn.execute(
                 f"""

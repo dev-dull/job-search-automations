@@ -633,11 +633,12 @@ def score_job():
         if parts.scheme != "https":
             return jsonify({"error": "submit the posting's https:// URL",
                             "scored": False}), 422
-        # A port or user info would give the same posting a second dedupe key
-        # (keys keep the netloc), so a stored posting would be scored again.
-        if not host or parts.netloc.lower() != host:
-            return jsonify({"error": "submit the posting's URL without a port or user "
-                                     "name", "scored": False}), 422
+        # A port, user info or upper-case host would give the same posting a
+        # second dedupe key (keys keep the netloc as written), so a stored
+        # posting would be scored again.
+        if not host or parts.netloc != host:
+            return jsonify({"error": "submit the posting's URL with a lower-case host "
+                                     "and no port or user name", "scored": False}), 422
         # Only a recognised ATS posting: a plain URL would be stored and later
         # fetched by the cleanup liveness sweep from this network, so a
         # strict submitter mustn't be able to choose arbitrary destinations.
@@ -775,12 +776,14 @@ def score_job():
     # update_rank_score only applies the status to discovered/ranked rows —
     # an applied/closed row keeps its workflow state on re-score (#51). Report
     # the row's actual status, which may therefore differ from new_status.
-    # Pinned to this posting's key: if cleanup removed the row since the
-    # upsert and a different posting took its id, don't rank that one.
+    # Pinned to this posting (key and, under truncated keys, the full UUID):
+    # if cleanup removed the row since the upsert and a different posting took
+    # its id, don't rank that one or report its id.
     # The status in the answer is the one this write left on that row
     # (RETURNING), not a later read that could see a different posting.
     actual_status = db.update_rank_score(job_id, rank, status=new_status,
-                                         dedupe_key=compute_dedupe_key(url))
+                                         dedupe_key=compute_dedupe_key(url),
+                                         posting_url=url)
     if actual_status is None:
         return jsonify({"error": "the posting's row was removed while it was being "
                                  "stored; submit it again",

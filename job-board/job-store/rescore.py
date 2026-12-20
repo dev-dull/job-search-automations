@@ -90,7 +90,8 @@ def main(argv=None) -> int:
             fit, r["posted_at"], db.get_platform_stats(r["ats_platform"]),
             discovered_at=r["discovered_at"], desirability_score=des,
             gated=gated, company=r["company"])
-        if not db.update_rank_score(row_id, rank, dedupe_key=compute_dedupe_key(r["url"])):
+        if not db.update_rank_score(row_id, rank, dedupe_key=compute_dedupe_key(r["url"]),
+                                    posting_url=r["url"]):
             failed += 1
             print(f"  ! id={r['id']} rank not written: its row was removed", file=sys.stderr)
             continue

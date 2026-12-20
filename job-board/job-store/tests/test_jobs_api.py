@@ -525,7 +525,8 @@ class JobsApiTest(unittest.TestCase):
         fetched = self._fake_fetcher()
         for url in ("https://[boards.greenhouse.io/acme/jobs/710",     # doesn't parse
                     "https://boards.greenhouse.io:443/acme/jobs/710",  # port
-                    "https://u@boards.greenhouse.io/acme/jobs/710"):   # user info
+                    "https://u@boards.greenhouse.io/acme/jobs/710",    # user info
+                    "https://Careers-Acme.icims.com/jobs/710/x/job"):  # host case
             resp = self.client.post("/jobs/score", json={"url": url, "strict": True})
             self.assertEqual(resp.status_code, 422, url)
             self.assertIs(resp.get_json()["scored"], False)
@@ -542,6 +543,20 @@ class JobsApiTest(unittest.TestCase):
             "url": "https://boards.greenhouse.io/embed/job_app?token=711", "strict": True})
         self.assertEqual(resp.status_code, 422)
         self.assertIs(resp.get_json()["fetched"], False)
+
+    def test_late_rank_write_needs_the_same_posting(self):
+        # Two postings under one truncated key: a rank computed for one must
+        # not land on the other, even when it holds the same id and key.
+        a = "https://jobs.lever.co/acme/1234abcd-1111-2222-3333-444455556666"
+        b = "https://jobs.lever.co/acme/1234abcd-9999-8888-7777-666655554444"
+        jid = db.upsert_job(url=b, company="Acme", title="B", description="d" * 200,
+                            ats_platform="lever", posted_at=None, discovered_by="poller",
+                            fit_score=None, analysis_json=None)
+        self.assertIsNone(db.update_rank_score(jid, 50.0, status="ranked",
+                                               dedupe_key="lever:1234abcd", posting_url=a))
+        self.assertEqual(db.update_rank_score(jid, 50.0, status="ranked",
+                                              dedupe_key="lever:1234abcd", posting_url=b),
+                         "ranked")
 
     def test_strict_submission_whose_ids_disagree_is_refused(self):
         # path says posting 111, gh_jid (which the key uses) says 222
