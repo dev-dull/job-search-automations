@@ -114,7 +114,13 @@ With `Accept: application/json`:
 - `expected_url` (optional, any URL form of the posting): if it doesn't resolve to the row's dedupe key, the write is refused with 409. SQLite can give a deleted row's id to a new posting, so a caller that picked the id earlier can be sure it still means the same posting. Ashby, Lever and Rippling keys keep only the first 8 hex digits of the posting UUID, so for those, when both URLs name a posting UUID (`ashby_jid` or a UUID path segment), it must match too. The write itself is pinned to the checked row's key and stored URL.
 - `apply` refuses (409) a job with a recorded rejection rather than reopen it.
 
-**Don't downgrade the job-store below this release once it has run.** Older versions clear a `callback_at` on any inbox save (the form doesn't send it), and older cleanup deletes rows whose only outcome data is a `callback_at`. Redeploying the newer version can't bring back what they deleted.
+**Don't run an older job-store against this database once this release has run, not even one meant only to serve reads.** Older versions lose data that this one keeps:
+
+- At startup, before serving anything, the older duplicate merge keeps only applied/closed rows under a shared key and deletes the rest, including open rows this release keeps because they carry outcome data (notes, a callback date). The outcome goes with them.
+- Older inbox saves clear `callback_at` (the form doesn't send it).
+- Older cleanup deletes rows whose only outcome data is a `callback_at`.
+
+Redeploying the newer version can't bring back what they deleted. If you must go back, restore a database backup taken before upgrading.
 
 ### `POST /admin/rerank` `POST /admin/cleanup`
 
