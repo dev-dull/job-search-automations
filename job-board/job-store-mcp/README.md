@@ -66,8 +66,19 @@ factor), and adds the posting to the board through the job-store's
   listing's key with other text and make the poller skip the real one.
   Partial identifiers (e.g. an 8-character `ashby_jid`) are never treated as a
   match for a stored posting.
-- **It needs a job-store from the same release or later.** Against an older
-  one it refuses to submit, since those safeguards would be missing.
+- **It needs a job-store from the same release or later.** It checks the
+  job-store's API level on every submission and refuses against an older one,
+  since those safeguards would be missing. Before turning submissions on,
+  confirm the job-store image is this release or later. Before rolling the
+  job-store back, set `MCP_MAX_SUBMISSIONS_PER_DAY=0` (or disable the MCP
+  server) and let in-flight submissions finish.
+- **`branch_high_priority.py` skips submitted postings by default.** Their
+  text came from the MCP client, and that script publishes it to your resume
+  repo, so they're included only with `--include-mcp` (review them first).
+- **Two different postings can't share a truncated key.** Ashby, Lever and
+  Rippling keys keep only 8 hex digits of the posting UUID. If one posting
+  holds a key, a different posting with the same prefix is refused, both here
+  and by the poller's seen-check, until the keys are widened (#100).
 - **It validates before paying.** Everything it sends ends up in the paid
   prompt, so it's all bounded: an http(s) URL with a real host (up to 2,048
   characters), a title (1-300), an optional company (up to 200), and

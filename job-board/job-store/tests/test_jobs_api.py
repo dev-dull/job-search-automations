@@ -332,6 +332,46 @@ class JobsApiTest(unittest.TestCase):
         self.assertEqual(rows[0]["dedupe_key"], "gh:1")
         self.assertEqual(self.client.post("/admin/rerank").status_code, 302)
 
+    def test_identifier_source_follows_the_platform(self):
+        from urls import posting_uuid, same_posting
+        u_a = "1234abcd-1111-2222-3333-444455556666"
+        u_b = "1234abcd-9999-8888-7777-666655554444"
+        from urls import compute_dedupe_key
+        # The identity comes from where the key came from. Under a Lever key
+        # it's the path UUID, never an ashby_jid parameter...
+        lever = f"https://jobs.lever.co/acme/{u_a}?ashby_jid={u_b}"
+        self.assertEqual(posting_uuid(lever, "lever:1234abcd"), u_a)
+        self.assertFalse(same_posting(lever, f"https://jobs.lever.co/acme/{u_b}",
+                                      "lever:1234abcd"))
+        # ...and without an explicit key it follows compute_dedupe_key, which
+        # gives ashby_jid precedence on any host, so the two always agree.
+        self.assertTrue(compute_dedupe_key(lever).startswith("ashby:"))
+        self.assertEqual(posting_uuid(lever), u_b)
+        ashby = f"https://acme.example/careers?ashby_jid={u_a}"
+        self.assertEqual(posting_uuid(ashby), u_a)
+
+    def test_seen_reports_the_api_level(self):
+        body = self.client.get("/jobs/seen", query_string={"url": "https://boards.greenhouse.io/acme/jobs/1"}).get_json()
+        self.assertEqual(body["api"], 2)
+
+    def test_liveness_probe_stays_on_default_ports_and_never_redirects(self):
+        import app as app_module
+        from unittest import mock
+        # non-default ports and non-http schemes aren't probed at all
+        with mock.patch("urllib.request.OpenerDirector.open") as opened:
+            for url in ("https://acme.example:8443/jobs/1", "ftp://acme.example/j",
+                        "https://acme.example:99999/x"):
+                self.assertFalse(app_module.is_url_dead(url), url)
+            opened.assert_not_called()
+        # a redirect is not followed and counts as "something is there"
+        import urllib.error
+        def redirect(req, timeout=None):
+            raise urllib.error.HTTPError(req.full_url, 302, "Found",
+                                         {"Location": "http://internal.example/"}, None)
+        with mock.patch("urllib.request.OpenerDirector.open", side_effect=redirect) as opened:
+            self.assertFalse(app_module.is_url_dead("https://acme.example/jobs/1"))
+            self.assertEqual(opened.call_count, 1)
+
     def test_upsert_looks_up_the_row_inside_its_write_transaction(self):
         # The row found must be the row written: the lookup runs after
         # BEGIN IMMEDIATE, so cleanup can't delete it (and a new posting

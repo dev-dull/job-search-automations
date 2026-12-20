@@ -552,7 +552,7 @@ def score_job():
         # Ashby/Lever/Rippling keys keep only 8 hex digits: a strict
         # submission must name the full posting UUID, or a partial URL would
         # be stored and later block the full one.
-        if key.startswith(TRUNCATED_UUID_KEYS) and not posting_uuid(url):
+        if key.startswith(TRUNCATED_UUID_KEYS) and not posting_uuid(url, key):
             return jsonify({"error": "this URL doesn't carry the posting's full id "
                                      "(UUID); submit the posting's own page URL",
                             "scored": False}), 422
@@ -795,6 +795,9 @@ def job_seen():
         "row_url": row["url"] if row else None,
         "status": row["status"] if row else None,
         "scored": bool(row and row.get("fit_score") is not None),
+        # API level, for clients that depend on this release's guarantees
+        # (2 = strict submissions, identity-checked writes, scoring claim).
+        "api": 2,
         "ambiguous": len(same) > 1,
         "candidates": [r["id"] for r in same] if len(same) > 1 else [],
     })
@@ -973,6 +976,7 @@ def is_url_dead(url):
     Network errors, timeouts, and other non-success statuses return False —
     we'd rather keep a live job around as 'maybe alive' than delete on noise."""
     import urllib.error
+    import urllib.parse
     import urllib.request
     if not url or url.startswith("manual-paste"):
         return False
@@ -984,19 +988,38 @@ def is_url_dead(url):
         return _workday.posting_dead(url) is True
     if "jobs.ashbyhq.com" in url:
         return _ashby.posting_dead(url) is True
+    # Stored URLs can come from producers we don't fully control (a strict MCP
+    # submission is held to recognised ATS hosts, but nothing else is), and
+    # this probe runs from the job-store's own network. So only probe plain
+    # http(s) on the default port, and don't follow redirects: a 3xx means
+    # "something is there", which is all this needs to know.
+    try:
+        parsed = urllib.parse.urlparse(url)
+        port = parsed.port
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https") or not parsed.hostname or port not in (None, 80, 443):
+        return False
+
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None
+
+    opener = urllib.request.build_opener(_NoRedirect)
     headers = {"User-Agent": "Mozilla/5.0 (compatible; job-store-cleanup/0.1)"}
     # Try HEAD first; many servers reject HEAD (405) so fall back to GET.
     for method in ("HEAD", "GET"):
         try:
             req = urllib.request.Request(url, method=method, headers=headers)
-            with urllib.request.urlopen(req, timeout=LIVENESS_TIMEOUT):
+            with opener.open(req, timeout=LIVENESS_TIMEOUT):
                 return False
         except urllib.error.HTTPError as err:
+            err.close()
             if err.code in (404, 410):
                 return True
             if err.code == 405 and method == "HEAD":
                 continue
-            return False
+            return False   # includes an unfollowed 3xx: something answered
         except Exception:
             return False
     return False

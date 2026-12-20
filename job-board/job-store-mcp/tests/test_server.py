@@ -48,7 +48,7 @@ class FakeClient:
     def get_score(self, url):
         return None
 
-    seen_answer = {"seen": False, "row_url": None}
+    seen_answer = {"seen": False, "row_url": None, "api": 2}
 
     def seen(self, url):
         return dict(self.seen_answer)
@@ -240,11 +240,11 @@ class SubmitPostingTest(unittest.TestCase):
 
     def test_known_scored_posting_is_free(self):
         self.build()
-        FakeClient.seen_answer = {"seen": True, "id": 1, "scored": True, "row_url": None}
+        FakeClient.seen_answer = {"seen": True, "id": 1, "scored": True, "row_url": None, "api": 2}
         try:
             result, err, audit = self.submit()
         finally:
-            FakeClient.seen_answer = {"seen": False, "row_url": None}
+            FakeClient.seen_answer = {"seen": False, "row_url": None, "api": 2}
         self.assertIsNone(err)
         out = result.structured_content
         self.assertEqual((out["cached"], out["spent"], out["submissions_left"]), (True, False, 2))
@@ -253,24 +253,24 @@ class SubmitPostingTest(unittest.TestCase):
 
     def test_known_but_unscored_posting_is_scored(self):
         self.build()
-        FakeClient.seen_answer = {"seen": True, "id": 1, "scored": False, "row_url": None}
+        FakeClient.seen_answer = {"seen": True, "id": 1, "scored": False, "row_url": None, "api": 2}
         try:
             result, err, _ = self.submit()
         finally:
-            FakeClient.seen_answer = {"seen": False, "row_url": None}
+            FakeClient.seen_answer = {"seen": False, "row_url": None, "api": 2}
         self.assertIsNone(err)
         self.assertTrue(any(c[0] == "submit" for c in self.client.calls))
 
     def test_ambiguous_or_foreign_key_is_refused(self):
         self.build()
-        for answer in ({"seen": True, "id": None, "row_url": None},
+        for answer in ({"seen": True, "id": None, "row_url": None, "api": 2},
                        {"seen": True, "id": 3, "ambiguous": True, "candidates": [3, 4],
-                        "row_url": "u"}):
+                        "row_url": "u", "api": 2}):
             FakeClient.seen_answer = answer
             try:
                 _, err, audit = self.submit()
             finally:
-                FakeClient.seen_answer = {"seen": False, "row_url": None}
+                FakeClient.seen_answer = {"seen": False, "row_url": None, "api": 2}
             self.assertIn("different posting", str(err))
             self.assertFalse(audit[0]["ok"])
         self.assertFalse(any(c[0] == "submit" for c in self.client.calls))
@@ -293,13 +293,13 @@ class SubmitPostingTest(unittest.TestCase):
 
     def test_cached_row_must_still_be_the_checked_posting(self):
         self.build()
-        FakeClient.seen_answer = {"seen": True, "id": 1, "scored": True,
+        FakeClient.seen_answer = {"seen": True, "id": 1, "scored": True, "api": 2,
                                   "row_url": "https://boards.greenhouse.io/acme/jobs/1"}
         try:
             # FakeClient.get_job's row has no url, i.e. not the checked row
             _, err, audit = self.submit()
         finally:
-            FakeClient.seen_answer = {"seen": False, "row_url": None}
+            FakeClient.seen_answer = {"seen": False, "row_url": None, "api": 2}
         self.assertIn("changed while", str(err))
         self.assertFalse(audit[0]["ok"])
 
@@ -326,11 +326,11 @@ class SubmitPostingTest(unittest.TestCase):
         self.assertEqual(sum(c[0] == "submit" for c in self.client.calls), 1)
         self.assertEqual(audit[0]["submissions_left"], 1)  # the lost one still counts
         # once it shows up as stored, the same posting is returned, not refused
-        FakeClient.seen_answer = {"seen": True, "id": 1, "scored": True, "row_url": None}
+        FakeClient.seen_answer = {"seen": True, "id": 1, "scored": True, "row_url": None, "api": 2}
         try:
             result, err3, _ = self.submit()
         finally:
-            FakeClient.seen_answer = {"seen": False, "row_url": None}
+            FakeClient.seen_answer = {"seen": False, "row_url": None, "api": 2}
         self.assertIsNone(err3)
         self.assertTrue(result.structured_content["cached"])
 
@@ -430,12 +430,14 @@ class SubmitPostingTest(unittest.TestCase):
 
     def test_old_job_store_gets_no_submissions(self):
         self.build()
-        FakeClient.seen_answer = {"seen": False}          # no row_url: pre-#98 job-store
-        try:
-            _, err, _ = self.submit()
-        finally:
-            FakeClient.seen_answer = {"seen": False, "row_url": None}
-        self.assertIn("too old", str(err))
+        for answer in ({"seen": False},                       # pre-#98 job-store
+                       {"seen": False, "row_url": None}):     # no api level
+            FakeClient.seen_answer = answer
+            try:
+                _, err, _ = self.submit()
+            finally:
+                FakeClient.seen_answer = {"seen": False, "row_url": None, "api": 2}
+            self.assertIn("too old", str(err))
         self.assertFalse(any(c[0] == "submit" for c in self.client.calls))
 
     def test_zero_removes_the_tool(self):

@@ -187,17 +187,19 @@ TRUNCATED_UUID_KEYS = ("ashby:", "lever:", "rippling:")
 _POSTING_UUID = re.compile(rf"/({_UUID})(?:/|$)", re.I)
 
 
-def posting_uuid(url):
-    """The posting's own UUID: Ashby's `ashby_jid`, else a UUID path segment
+def posting_uuid(url, key=None):
+    """The posting's own UUID, from the same place compute_dedupe_key reads
+    it: Ashby's `ashby_jid` (Ashby keys only), else a UUID path segment
     (Ashby, Lever, Rippling). Never a UUID in some other query parameter,
     such as a tracking id. None when there isn't one, or the URL won't
     parse (pre-scored POSTs can store URLs urlparse rejects)."""
+    key = key if key is not None else compute_dedupe_key(url or "")
     try:
         u = urllib.parse.urlparse(url or "")
         jid = (urllib.parse.parse_qs(u.query).get("ashby_jid") or [""])[0]
     except ValueError:
         return None
-    if re.fullmatch(_UUID, jid, re.I):
+    if (key or "").startswith("ashby:") and re.fullmatch(_UUID, jid, re.I):
         return jid.lower()
     m = _POSTING_UUID.search(u.path or "")
     return m.group(1).lower() if m else None
@@ -213,7 +215,7 @@ def same_posting(a, b, key):
     is always the same posting."""
     if a == b or not (key or "").startswith(TRUNCATED_UUID_KEYS):
         return True
-    ua, ub = posting_uuid(a), posting_uuid(b)
+    ua, ub = posting_uuid(a, key), posting_uuid(b, key)
     return ua is not None and ua == ub
 
 

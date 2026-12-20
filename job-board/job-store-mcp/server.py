@@ -329,7 +329,7 @@ def build_server(client: JobStoreClient, write_limit: SlidingWindow,
                     seen = await call(client.seen, url)
                 except ToolError as err:
                     refuse(f"couldn't check the board first, so nothing was submitted: {err}")
-                if "row_url" not in seen:
+                if "row_url" not in seen or (seen.get("api") or 0) < 2:
                     # A job-store from before #98 has none of the safeguards
                     # this relies on (identity check, scoring claim, strict
                     # host), so don't spend against it.

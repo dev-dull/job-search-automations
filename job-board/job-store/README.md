@@ -130,6 +130,8 @@ Redeploying the newer version can't bring back what they deleted. If you must go
 
 ### `POST /admin/rerank` `POST /admin/cleanup`
 
+The `cleanup` liveness probe only fetches plain http(s) URLs on the default port and never follows redirects (a 3xx counts as alive), since it runs from the job-store's network against URLs producers supplied.
+
 `rerank` recomputes and persists `rank_score` for every row (mostly cosmetic since reads recompute live). `cleanup` deletes age-aged and dead-URL rows in `discovered`/`ranked` status that have no outcome data; threshold via the `cleanup_days_threshold` setting.
 
 ### `/companies` `/companies/<id>` `/companies.json`
