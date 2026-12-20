@@ -97,7 +97,7 @@ def fetch_posting(url: str) -> dict[str, Any]:
     per-posting API: one request. Raises PostingGone on a 404."""
     from datetime import datetime, timezone
 
-    from ._posting import NotAPostingURL, PostingGone, gone_status, posting
+    from ._posting import NotAPostingURL, PostingGone, gone_status, pace, posting
 
     m = _POSTING_PATH.match(urllib.parse.urlsplit(url).path or "")
     if not m:
@@ -105,6 +105,7 @@ def fetch_posting(url: str) -> dict[str, Any]:
                          "(expected jobs.lever.co/<company>/<uuid>)")
     company, uuid = m.group(1), m.group(2).lower()
     api = POSTING_API.format(company=urllib.parse.quote(company, safe=""), uuid=uuid)
+    pace(api)
     req = urllib.request.Request(api, headers={"User-Agent": "job-store/0.1"})
     try:
         with urllib.request.urlopen(req, timeout=TIMEOUT_SEC) as resp:

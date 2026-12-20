@@ -164,8 +164,9 @@ def fetch_posting(url: str) -> dict[str, Any]:
     __NEXT_DATA__: one request. Raises PostingGone on a 404/410. A page
     without posting data is an error, not proof the posting is gone (it can
     be a bot check)."""
-    from ._posting import PostingGone, gone_status, posting
+    from ._posting import PostingGone, gone_status, pace, posting
 
+    pace(url)
     try:
         page = _http_get(url, accept="text/html")
     except Exception as err:

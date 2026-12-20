@@ -217,7 +217,7 @@ def fetch_posting(url: str) -> dict[str, Any]:
     jobs/<id> and its job-boards / boards-api forms), from the per-job API:
     one request. Raises PostingGone on a 404, ValueError when the URL names
     no board, and the HTTP error otherwise."""
-    from ._posting import NotAPostingURL, PostingGone, gone_status, posting
+    from ._posting import NotAPostingURL, PostingGone, gone_status, pace, posting
 
     u = urllib.parse.urlsplit(url)
     m = _BOARD_PATH.match(u.path or "")
@@ -227,6 +227,7 @@ def fetch_posting(url: str) -> dict[str, Any]:
     board, jid = m.group(1), m.group(2)
     api = BOARDS_API_JOB.format(board=urllib.parse.quote(board, safe=""),
                                 jid=urllib.parse.quote(jid, safe=""))
+    pace(api)
     req = urllib.request.Request(api, headers={"User-Agent": "job-store/0.1"})
     try:
         with urllib.request.urlopen(req, timeout=TIMEOUT_SEC) as resp:

@@ -16,7 +16,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import adapters  # noqa: E402
-from adapters import workday  # noqa: E402
+from adapters import _posting, workday  # noqa: E402
 from urls import compute_dedupe_key  # noqa: E402
 
 UUID = "1234abcd-1111-2222-3333-444455556666"
@@ -48,8 +48,45 @@ def _serve(body=None, status=None, error_body=b""):
 def _fetch(url, **serve):
     urlopen, seen = _serve(**serve)
     with mock.patch("urllib.request.urlopen", urlopen), \
-            mock.patch.object(workday, "_space_out", lambda host: None):
+            mock.patch.object(workday, "_space_out", lambda host: None), \
+            mock.patch.object(_posting, "MIN_INTERVAL_SEC", 0):
         return adapters.fetch_posting(url, compute_dedupe_key(url)), seen
+
+
+class PacingTest(unittest.TestCase):
+    def test_back_to_back_fetches_to_one_host_are_spaced(self):
+        clock = {"t": 100.0}
+        slept = []
+        def sleep(sec):
+            slept.append(round(sec, 3))
+            clock["t"] += sec
+        now = lambda: clock["t"]
+        _posting._last_request.clear()
+        _posting.pace("https://api.example-ats.com/a", _sleep=sleep, _now=now)
+        clock["t"] += 0.25
+        _posting.pace("https://api.example-ats.com/b", _sleep=sleep, _now=now)
+        _posting.pace("https://other.example-ats.com/c", _sleep=sleep, _now=now)
+        self.assertEqual(slept, [0.75])   # same host waited; another host didn't
+
+    def test_every_fetcher_paces_its_request_host(self):
+        paced = []
+        with mock.patch.object(_posting, "pace", paced.append):
+            for url, body in (
+                    ("https://job-boards.greenhouse.io/acme/jobs/1", {"id": 1, "content": "x"}),
+                    (f"https://jobs.lever.co/acme/{UUID}", {"id": UUID}),
+                    (f"https://jobs.ashbyhq.com/acme/{UUID}", {"jobs": [{"id": UUID}]}),
+                    (f"https://ats.rippling.com/acme/jobs/{UUID}", "<html></html>"),
+                    ("https://careers-acme.icims.com/jobs/1/x/job", "<html></html>")):
+                urlopen, _ = _serve(body=body)
+                with mock.patch("urllib.request.urlopen", urlopen):
+                    try:
+                        adapters.fetch_posting(url, compute_dedupe_key(url))
+                    except ValueError:
+                        pass   # the page fixtures carry no posting data
+        hosts = [u.split("/")[2] for u in paced]
+        self.assertEqual(hosts, ["boards-api.greenhouse.io", "api.lever.co",
+                                 "api.ashbyhq.com", "ats.rippling.com",
+                                 "careers-acme.icims.com"])
 
 
 class GreenhouseTest(unittest.TestCase):

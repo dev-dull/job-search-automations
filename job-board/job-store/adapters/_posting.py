@@ -8,7 +8,28 @@ posting. Pure fetch helpers, like the rest of the adapters: no DB access.
 
 from __future__ import annotations
 
+import threading
+import time
 import urllib.error
+import urllib.parse
+
+# Minimum gap between two strict fetches to the same request host (the API
+# host actually called, e.g. boards-api.greenhouse.io). The job-store also runs
+# one fetch at a time, so this only spaces back-to-back submissions.
+MIN_INTERVAL_SEC = 1.0
+_last_request: dict[str, float] = {}
+_pace_lock = threading.Lock()
+
+
+def pace(request_url: str, *, _sleep=time.sleep, _now=time.monotonic) -> None:
+    """Wait until MIN_INTERVAL_SEC has passed since the last fetch to this
+    URL's host, then record this one. Call right before the request."""
+    host = (urllib.parse.urlsplit(request_url).hostname or "").lower()
+    with _pace_lock:
+        wait = _last_request.get(host, float("-inf")) + MIN_INTERVAL_SEC - _now()
+        if wait > 0:
+            _sleep(wait)
+        _last_request[host] = _now()
 
 
 class PostingGone(Exception):

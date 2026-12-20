@@ -159,9 +159,10 @@ def fetch_posting(url: str) -> dict[str, Any]:
     """The posting at <tenant>.icims.com/jobs/<id>/..., from the page's
     schema.org JobPosting (the `?in_iframe=1` view): one request. Raises
     PostingGone on a 404/410; a page without JobPosting data is an error."""
-    from ._posting import PostingGone, gone_status, posting
+    from ._posting import PostingGone, gone_status, pace, posting
 
     sep = "&" if "?" in url else "?"
+    pace(url)
     try:
         page = _http_get(f"{url}{sep}in_iframe=1")
     except Exception as err:

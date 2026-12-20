@@ -124,7 +124,7 @@ def fetch_posting(url: str) -> dict[str, Any]:
     other postings but not this one: the board API is the authority here (the
     job page is a shell that returns 200 for anything, see posting_dead). An
     empty board is an ordinary error."""
-    from ._posting import NotAPostingURL, PostingGone, gone_status, posting
+    from ._posting import NotAPostingURL, PostingGone, gone_status, pace, posting
 
     m = _POSTING_URL.search(url or "")
     if not m:
@@ -132,6 +132,7 @@ def fetch_posting(url: str) -> dict[str, Any]:
                          "(expected jobs.ashbyhq.com/<org>/<uuid>)")
     org, uuid = m.group(1), m.group(2).lower()
     api = API_URL.format(org=urllib.parse.quote(org, safe=""))
+    pace(api)
     req = urllib.request.Request(api, headers={"User-Agent": "job-store/0.1"})
     try:
         with urllib.request.urlopen(req, timeout=TIMEOUT_SEC) as resp:
