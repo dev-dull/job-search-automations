@@ -86,11 +86,41 @@ Read-only lookup. Returns the existing score for a URL without spending another 
 
 ### `GET /jobs?status={open|applied|closed|all}`
 
-JSON list of jobs in the named view, with live-recomputed ranks.
+JSON list of jobs in the named view, with live-recomputed ranks, best first. Optional filters (none means every matching row, as before):
+
+- `gated=0|1` — only postings that passed every hard gate (`0`) or only floored ones (`1`)
+- `since=24h|7d|<ISO date>` — only postings discovered since then (UTC)
+- `limit=1..500` — applied after the rank sort, so it keeps the best rows
+
+### `GET /jobs/<id>`
+
+One job, decorated like a `GET /jobs` row, including its outcome fields.
+
+### `GET /jobs/seen?url=<encoded>`
+
+Whether the board already holds this posting, matched by dedupe key (computed server-side, so URL variants and tracking params still match). Returns `{url, dedupe_key, seen, id, status, scored, ambiguous, candidates}`. When several rows share the key, `id` is the exact posting (same stored URL, else the same posting UUID); if that still leaves more than one, `ambiguous` is true and `candidates` lists them. `seen` with `id: null` means the key is known but every row with it is a different posting. Never scores.
 
 ### `POST /jobs/<id>/{apply,dismiss,outcome}`
 
-Form-encoded. `apply` records the resume-repo branch name; `dismiss` closes the row; `outcome` records `referral`, `callback`, `ghosted`, `rejected`, `offer`, `notes`. Marking `rejected` also auto-closes the row.
+Form-encoded. `apply` records the resume-repo branch name; `dismiss` closes the row; `outcome` records `referral`, `callback`, `callback_at`, `ghosted`, `rejected`, `offer`, `notes`. Marking `rejected` also auto-closes the row.
+
+**Scripts and other non-browser callers must send `Accept: application/json`.** They get `{"id", "status"}`, a 404 for an unknown id, and a 4xx with a JSON `error` for anything refused, instead of a redirect that looks the same whether or not anything was saved.
+
+**`outcome` changed in this release.** Without `Accept: application/json`, the route now saves only forms rendered by the current inbox (they carry `shown_*` fields), and only the fields the user changed. Any other form post, including a script that sends every field the way the old contract described, saves **nothing** and is redirected to the inbox with `stale_form=1`. Callers that relied on the old full-replace behaviour should switch to the JSON form below.
+
+With `Accept: application/json`:
+
+- `outcome` **patches**: only the fields sent change (`1`/`0` for the flags, text for `callback_at`/`notes`), in one statement, so a concurrent update to another field isn't erased.
+- `expected_url` (optional, any URL form of the posting): if it doesn't resolve to the row's dedupe key, the write is refused with 409. SQLite can give a deleted row's id to a new posting, so a caller that picked the id earlier can be sure it still means the same posting. Ashby, Lever and Rippling keys keep only the first 8 hex digits of the posting UUID, so for those, when both URLs name a posting UUID (`ashby_jid` or a UUID path segment), it must match too. The write itself is pinned to the checked row's key and stored URL.
+- `apply` marks only open (`discovered`/`ranked`) jobs, as the inbox's Apply button does. It refuses (409) a job that's already applied (the answer includes its `branch` and `applied_at`, so a caller that lost a response can tell the first attempt worked), closed, or has a recorded rejection.
+
+**Don't run an older job-store against this database once this release has run, not even one meant only to serve reads.** Older versions lose data that this one keeps:
+
+- At startup, before serving anything, the older duplicate merge keeps only applied/closed rows under a shared key and deletes the rest, including open rows this release keeps because they carry outcome data (notes, a callback date). The outcome goes with them.
+- Older inbox saves clear `callback_at` (the form doesn't send it).
+- Older cleanup deletes rows whose only outcome data is a `callback_at`.
+
+Redeploying the newer version can't bring back what they deleted. If you must go back, restore a database backup taken before upgrading.
 
 ### `POST /admin/rerank` `POST /admin/cleanup`
 

@@ -25,7 +25,7 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 
 import db
 import ranking
-from urls import canonicalize_url
+from urls import _UUID, canonicalize_url, compute_dedupe_key
 
 
 app = Flask(__name__)
@@ -378,6 +378,7 @@ def index():
         filter_status=status,
         cleanup_days=cleanup_days,
         cleanup_summary=cleanup_summary,
+        stale_form=request.args.get("stale_form") == "1",
         extension_available=_extension_xpi() is not None,
         total_in_view=total_in_view,
         show_all=show_all,
@@ -565,6 +566,29 @@ def get_resume():
         return jsonify({"error": str(err)}), 500
 
 
+JOBS_LIMIT_MAX = 500
+_SINCE_RELATIVE = re.compile(r"^(\d{1,4})([hd])$")
+
+
+def _parse_since(raw):
+    """`since` for GET /jobs: '<N>h' / '<N>d' relative to now, or an ISO date
+    or datetime (naive means UTC). Returns a naive UTC datetime, to compare
+    with `discovered_at` (SQLite CURRENT_TIMESTAMP, UTC). Raises ValueError."""
+    m = _SINCE_RELATIVE.match(raw)
+    if m:
+        n, unit = int(m.group(1)), m.group(2)
+        delta = timedelta(hours=n) if unit == "h" else timedelta(days=n)
+        return datetime.now(timezone.utc).replace(tzinfo=None) - delta
+    value = datetime.fromisoformat(raw)
+    if value.tzinfo is not None:
+        value = value.astimezone(timezone.utc).replace(tzinfo=None)
+    return value
+
+
+def _bad_request(message):
+    return jsonify({"error": message}), 400
+
+
 @app.route("/jobs", methods=["GET"])
 def list_jobs_json():
     # Mirror the UI's status filter: "open" is a logical state, not a row
@@ -577,55 +601,274 @@ def list_jobs_json():
         statuses = ["discovered", "ranked"]
     else:
         statuses = [status]
+
+    # Optional narrowing (#85). With none of these, the response is exactly
+    # what it always was: every matching row, live-ranked, best first.
+    gated = None
+    raw_gated = request.args.get("gated")
+    if raw_gated not in (None, ""):
+        if raw_gated not in ("0", "1"):
+            return _bad_request("gated must be 0 or 1")
+        gated = raw_gated == "1"
+    since = None
+    raw_since = (request.args.get("since") or "").strip()
+    if raw_since:
+        try:
+            since = _parse_since(raw_since)
+        except (ValueError, OverflowError):
+            return _bad_request("since must be <N>h, <N>d, or an ISO date/datetime")
+    limit = None
+    raw_limit = request.args.get("limit")
+    if raw_limit not in (None, ""):
+        try:
+            limit = int(raw_limit)
+        except ValueError:
+            return _bad_request("limit must be an integer")
+        if not 1 <= limit <= JOBS_LIMIT_MAX:
+            return _bad_request(f"limit must be between 1 and {JOBS_LIMIT_MAX}")
+
     # Pull in stable order then re-rank live so consumers see fresh scores.
-    jobs = db.list_jobs(statuses=statuses, order="id DESC")
+    jobs = db.list_jobs(statuses=statuses, order="id DESC", gated=gated, since=since)
     jobs = _with_live_rank(jobs)
     jobs.sort(
         key=lambda j: -(j.get("rank_score") if j.get("rank_score") is not None else -1),
     )
+    # The limit applies after the live-rank sort, so it keeps the best rows,
+    # not the newest ones.
+    if limit is not None:
+        jobs = jobs[:limit]
     return jsonify([_decorate(j) for j in jobs])
 
 
-# ---------------------------------------------------------------------------
-# Routes — actions (form-encoded, redirect back to /)
-# ---------------------------------------------------------------------------
+@app.route("/jobs/<int:job_id>", methods=["GET"])
+def get_job_json(job_id):
+    """One job, live-ranked and decorated like a GET /jobs row, including its
+    outcome fields (so API callers can merge an outcome update, #85)."""
+    row = db.get_job(job_id) if _valid_id(job_id) else None
+    if not row:
+        return jsonify({"error": "job not found"}), 404
+    return jsonify(_decorate(_with_live_rank([dict(row)])[0]))
+
+
+@app.route("/jobs/seen", methods=["GET"])
+def job_seen():
+    """Whether the board already holds a posting for this URL, by dedupe key,
+    computed here so clients can't drift from `urls.compute_dedupe_key` (#85).
+    Never scores and never calls Anthropic."""
+    raw = (request.args.get("url") or "").strip()
+    if not raw:
+        return _bad_request("url is required")
+    canonical = canonicalize_url(raw)
+    key = compute_dedupe_key(canonical)
+    rows = db.get_jobs_by_dedupe_key(key)
+    # Several rows can share a key. Prefer the exact posting (same stored URL,
+    # else the same posting UUID); if that still leaves more than one, say so
+    # rather than present one id as the match.
+    exact = [r for r in rows if r["url"] == canonical]
+    same = exact or [r for r in rows if _same_posting_uuid(canonical, r["url"], key)]
+    row = same[0] if same else None
+    return jsonify({
+        "url": canonical,
+        "dedupe_key": key,
+        "seen": bool(rows),
+        "id": row["id"] if row else None,
+        "status": row["status"] if row else None,
+        "scored": bool(row and row.get("fit_score") is not None),
+        "ambiguous": len(same) > 1,
+        "candidates": [r["id"] for r in same] if len(same) > 1 else [],
+    })
+
+
+def _wants_json():
+    """True when the caller asked for JSON (the MCP server, scripts) rather
+    than the inbox's form-post-and-redirect flow."""
+    return request.accept_mimetypes.best == "application/json"
+
+
+def _api_target(job_id):
+    """For JSON callers: (row, pin, None) or (None, None, error).
+
+    `expected_url`, when sent, must name this row's posting: same dedupe key
+    and, when both URLs carry one, the same posting UUID. SQLite can hand a
+    deleted row's id to a new posting, so a caller that picked an id earlier
+    (an agent between listing and acting) sends the posting's URL to be sure
+    the write lands on the posting the user chose. The returned pin (the
+    checked row's dedupe key and stored url) goes into the write's own WHERE
+    clause, so the row can't change between this check and the commit."""
+    row = db.get_job(job_id) if _valid_id(job_id) else None
+    if not row:
+        return None, None, (jsonify({"error": "job not found"}), 404)
+    expected = (request.form.get("expected_url") or "").strip()
+    pin = None
+    if expected:
+        key = compute_dedupe_key(canonicalize_url(expected))
+        if key != row["dedupe_key"] or not _same_posting_uuid(expected, row["url"], key):
+            return None, None, _changed(job_id, row["url"])
+        pin = (row["dedupe_key"], row["url"])
+    return row, pin, None
+
+
+SQLITE_MAX_ID = 2**63 - 1
+_POSTING_UUID = re.compile(rf"/({_UUID})(?:/|$)", re.I)
+
+
+def _valid_id(job_id):
+    """Flask's int converter accepts ids SQLite can't bind (OverflowError)."""
+    return 0 < job_id <= SQLITE_MAX_ID
+
+
+def _posting_uuid(url):
+    """The posting's own UUID: Ashby's `ashby_jid`, else a UUID path segment
+    (Ashby, Lever, Rippling). Never a UUID in some other query parameter,
+    such as a tracking id. None when there isn't one, or the URL won't
+    parse (pre-scored POSTs can store URLs urlparse rejects)."""
+    from urllib.parse import parse_qs, urlparse
+    try:
+        u = urlparse(url or "")
+        jid = (parse_qs(u.query).get("ashby_jid") or [""])[0]
+    except ValueError:
+        return None
+    if re.fullmatch(_UUID, jid, re.I):
+        return jid.lower()
+    m = _POSTING_UUID.search(u.path or "")
+    return m.group(1).lower() if m else None
+
+
+# Providers whose dedupe key keeps only the first 8 hex digits of the posting
+# UUID (urls.compute_dedupe_key), so two postings can share a key.
+_TRUNCATED_UUID_KEYS = ("ashby:", "lever:", "rippling:")
+
+
+def _same_posting_uuid(a, b, key):
+    """For truncated-UUID keys, the posting UUIDs must match when both URLs
+    name one. Other keys (gh:<id>, wd:..., ...) already identify the posting
+    in full, and their URLs may carry unrelated UUIDs, so they aren't compared.
+    An exact match with the stored URL is always the same posting."""
+    if a == b or not (key or "").startswith(_TRUNCATED_UUID_KEYS):
+        return True
+    ua, ub = _posting_uuid(a), _posting_uuid(b)
+    return ua is None or ub is None or ua == ub
+
+
+def _apply_refusal(row):
+    """Why a JSON Apply can't mark this job applied (409), or None. Mirrors
+    the inbox, which offers Apply only on open (discovered/ranked) jobs."""
+    if row["rejected"]:
+        return jsonify({"error": f"job {row['id']} has a recorded rejection; "
+                                 "clear it before marking the job applied"}), 409
+    if row["status"] == "applied":
+        return jsonify({"error": f"job {row['id']} is already marked applied",
+                        "status": "applied", "branch": row["branch"],
+                        "applied_at": row["applied_at"]}), 409
+    if row["status"] not in ("discovered", "ranked"):
+        return jsonify({"error": f"job {row['id']} is {row['status']}; only open "
+                                 "jobs can be marked applied"}), 409
+    return None
+
+
+def _changed(job_id, url=None):
+    return jsonify({"error": f"job {job_id} is a different posting than expected_url, "
+                             "or no longer exists", "url": url}), 409
+
+
+def _done(job_id, status):
+    """The JSON result of a committed write."""
+    return jsonify({"id": job_id, "status": status})
+
 
 @app.route("/jobs/<int:job_id>/apply", methods=["POST"])
 def apply_job(job_id):
+    if _wants_json():
+        row, pin, error = _api_target(job_id)
+        if error:
+            return error
+        refusal = _apply_refusal(row)
+        if refusal:
+            return refusal
+        branch = (request.form.get("branch") or "").strip() or _generate_branch_name(dict(row))
+        if not db.mark_applied_guarded(job_id, branch, pin):
+            # Lost a race since the check above: say which one.
+            now = db.get_job(job_id)
+            if now and (pin is None or now["url"] == pin[1]):
+                refusal = _apply_refusal(now)
+                if refusal:
+                    return refusal
+            return _changed(job_id)
+        return _done(job_id, "applied")
     row = db.get_job(job_id)
     if not row:
         abort(404)
     branch = (request.form.get("branch") or "").strip() or _generate_branch_name(dict(row))
     db.mark_applied(job_id, branch)
-    db.upsert_outcome(job_id)  # ensure outcomes row exists
+    db.ensure_outcome(job_id)  # create the outcomes row without wiping one
     return redirect(url_for("index", status="applied"))
 
 
 @app.route("/jobs/<int:job_id>/dismiss", methods=["POST"])
 def dismiss_job(job_id):
+    # The browser flow has always redirected even for a missing id; API
+    # callers get a real 404 instead of a silent no-op.
+    if _wants_json():
+        _, pin, error = _api_target(job_id)
+        if error:
+            return error
+        if not db.set_status_guarded(job_id, "closed", pin):
+            return _changed(job_id)
+        return _done(job_id, "closed")
     db.update_status(job_id, "closed")
     return redirect(url_for("index", status=request.args.get("status", "open")))
 
 
+_TRUE = {"1", "true", "on", "yes"}
+_FALSE = {"0", "false", "off", "no", ""}
+
+
 @app.route("/jobs/<int:job_id>/outcome", methods=["POST"])
 def record_outcome(job_id):
-    rejected = bool(request.form.get("rejected"))
-    db.upsert_outcome(
-        job_id,
-        referral=bool(request.form.get("referral")),
-        callback=bool(request.form.get("callback")),
-        callback_at=request.form.get("callback_at") or None,
-        ghosted=bool(request.form.get("ghosted")),
-        rejected=rejected,
-        offer=bool(request.form.get("offer")),
-        notes=(request.form.get("notes") or "").strip(),
-    )
-    # A rejection is a terminal state; auto-close so it leaves the applied
-    # list without the user having to click Dismiss separately. The outcome
-    # row stays intact (cascade-protected), so historical stats are kept.
-    if rejected:
-        db.update_status(job_id, "closed")
-    return redirect(url_for("index", status="applied"))
+    if _wants_json():
+        # API callers patch: only the fields they send change, applied in one
+        # statement, so a concurrent update to another field isn't erased.
+        _, pin, error = _api_target(job_id)
+        if error:
+            return error
+        fields = {}
+        for name in db.OUTCOME_FLAGS:
+            if name in request.form:
+                raw = request.form[name].strip().lower()
+                if raw not in _TRUE | _FALSE:
+                    return _bad_request(f"{name} must be 1 or 0")
+                fields[name] = raw in _TRUE
+        for name in ("callback_at", "notes"):
+            if name in request.form:
+                fields[name] = request.form[name].strip() or None
+        if not fields:
+            return _bad_request("send at least one outcome field")
+        status = db.patch_outcome(job_id, fields, pin)
+        if status is None:
+            return _changed(job_id)
+        return _done(job_id, status)
+
+    # The inbox form says what it showed (shown_*), so save only the fields
+    # the user changed, as a patch. A form left open while an API client
+    # recorded something (a rejection, say) then can't write the stale value
+    # back over it.
+    if request.form.get("shown"):
+        fields = {}
+        for name in db.OUTCOME_FLAGS:
+            now = bool(request.form.get(name))
+            if now != (request.form.get(f"shown_{name}") == "1"):
+                fields[name] = now
+        notes = (request.form.get("notes") or "").strip()
+        if notes != (request.form.get("shown_notes") or "").strip():
+            fields["notes"] = notes
+        if fields:
+            db.patch_outcome(job_id, fields)
+        return redirect(url_for("index", status="applied"))
+
+    # No shown_*: the page was rendered by a job-store from before this
+    # release. Replacing every field from it could erase what an API client
+    # recorded since (a rejection, notes), so ask for a reload instead.
+    return redirect(url_for("index", status="applied", stale_form=1))
 
 
 CLEANUP_DAYS_KEY = "cleanup_days_threshold"
@@ -725,8 +968,12 @@ def cleanup_stale():
                 except Exception:
                     pass
 
-    to_delete = set(age_stale_ids) | set(dead_ids)
-    deleted = db.delete_jobs(list(to_delete))
+    # Delete the swept rows themselves (id + url + discovered_at), re-checking
+    # eligibility at delete time: the sweep above can take a while, and an id
+    # can be reused for a new posting in the meantime.
+    by_id = {r["id"]: r for r in candidates}
+    to_delete = [by_id[i] for i in set(age_stale_ids) | set(dead_ids)]
+    deleted = db.delete_cleanup_candidates(to_delete)
 
     return redirect(url_for(
         "index",

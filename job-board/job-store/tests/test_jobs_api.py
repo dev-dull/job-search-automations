@@ -1,0 +1,449 @@
+"""JSON API additions for API clients such as the MCP server (#85).
+
+Pins: GET /jobs filters (gated, since, limit) and that no filter means the old
+behaviour; GET /jobs/<id>; GET /jobs/seen dedupes by key across URL variants
+and never scores; the write routes answer JSON to API callers but still
+redirect the browser; and a second Apply keeps a recorded outcome.
+
+Needs Flask (requirements.txt); skipped when it isn't installed. db.DB_PATH is
+assigned before `app` is imported, because importing app runs db.init_db().
+"""
+
+import importlib.util
+import json
+import os
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+flask = importlib.util.find_spec("flask")
+
+import db  # noqa: E402
+
+JSON = {"Accept": "application/json"}
+BROWSER = {"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"}
+
+
+def _job(n, *, fit=80, gated=0, desirability=60):
+    analysis = {"candidate_score": fit, "desirability_score": desirability,
+                "gate_failures": []}
+    return db.upsert_job(
+        url=f"https://boards.greenhouse.io/acme/jobs/{n}", company="Acme",
+        title=f"Role {n}", description="d" * 200,
+        ats_platform="greenhouse", posted_at=None, discovered_by="test",
+        fit_score=fit, analysis_json=json.dumps(analysis),
+        desirability_score=desirability, gated=gated)
+
+
+def _set_discovered(job_id, when):
+    with db.cursor() as conn:
+        conn.execute("UPDATE jobs SET discovered_at = ? WHERE id = ?",
+                     (when.strftime("%Y-%m-%d %H:%M:%S"), job_id))
+
+
+@unittest.skipIf(flask is None, "Flask not installed")
+class JobsApiTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        db.DB_PATH = Path(tempfile.mkdtemp()) / "api-test.db"
+        import app as app_module
+        cls.client = app_module.app.test_client()
+
+    def setUp(self):
+        db.DB_PATH = Path(tempfile.mkdtemp()) / "api-test.db"
+        db.init_db()
+
+    def _jobs(self, query=""):
+        resp = self.client.get("/jobs" + query)
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        return resp.get_json()
+
+    # -- GET /jobs filters --------------------------------------------------
+
+    def test_no_filters_returns_every_row_best_first(self):
+        _job(1, fit=50, desirability=50)
+        _job(2, fit=95, desirability=95)
+        _job(3, fit=70, desirability=70, gated=1)
+        rows = self._jobs()
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows[0]["title"], "Role 2")
+
+    def test_gated_filter(self):
+        _job(1, gated=0)
+        _job(2, gated=1)
+        self.assertEqual([r["title"] for r in self._jobs("?gated=0")], ["Role 1"])
+        self.assertEqual([r["title"] for r in self._jobs("?gated=1")], ["Role 2"])
+
+    def test_since_relative_and_absolute(self):
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        old = _job(1)
+        new = _job(2)
+        _set_discovered(old, now - timedelta(days=3))
+        _set_discovered(new, now - timedelta(hours=2))
+        self.assertEqual([r["title"] for r in self._jobs("?since=24h")], ["Role 2"])
+        self.assertEqual(len(self._jobs("?since=7d")), 2)
+        day = (now - timedelta(days=1)).date().isoformat()
+        self.assertEqual([r["title"] for r in self._jobs(f"?since={day}")], ["Role 2"])
+
+    def test_limit_keeps_the_best_rows_not_the_newest(self):
+        _job(1, fit=95, desirability=95)   # oldest id, best rank
+        _job(2, fit=40, desirability=40)
+        _job(3, fit=60, desirability=60)
+        self.assertEqual([r["title"] for r in self._jobs("?limit=2")],
+                         ["Role 1", "Role 3"])
+
+    def test_filters_combine_with_status(self):
+        a = _job(1)
+        _job(2, gated=1)
+        with db.cursor() as conn:
+            conn.execute("UPDATE jobs SET status = 'closed' WHERE id = ?", (a,))
+        self.assertEqual(self._jobs("?status=open&gated=0"), [])
+
+    def test_bad_params_are_400(self):
+        for q in ("?gated=yes", "?since=tomorrow", "?since=5w", "?limit=0",
+                  "?limit=501", "?limit=ten"):
+            resp = self.client.get("/jobs" + q)
+            self.assertEqual(resp.status_code, 400, q)
+            self.assertIn("error", resp.get_json())
+
+    def test_since_edge_cases(self):
+        jid = _job(1)
+        _set_discovered(jid, datetime(2026, 12, 1, 12, 0, 0))
+        # fractional seconds count: 12:00:00.5 is after the row
+        self.assertEqual(self._jobs("?since=2026-12-01T12:00:00.5"), [])
+        self.assertEqual(len(self._jobs("?since=2026-12-01T12:00:00")), 1)
+        self.assertEqual(len(self._jobs("?since=0999-01-01")), 1)
+        # converts to before year 1: a 400, not a 500
+        resp = self.client.get("/jobs", query_string={"since": "0001-01-01T00:00:00+01:00"})
+        self.assertEqual(resp.status_code, 400)
+
+    # -- GET /jobs/<id> -----------------------------------------------------
+
+    def test_get_one_job(self):
+        jid = _job(1)
+        resp = self.client.get(f"/jobs/{jid}")
+        self.assertEqual(resp.status_code, 200)
+        body = resp.get_json()
+        self.assertEqual(body["id"], jid)
+        self.assertIn("rank_score", body)
+        self.assertEqual(self.client.get("/jobs/9999").status_code, 404)
+
+    # -- GET /jobs/seen -----------------------------------------------------
+
+    def test_seen_matches_url_variants_by_key(self):
+        jid = _job(7)
+        for variant in ("https://boards.greenhouse.io/acme/jobs/7",
+                        "https://boards.greenhouse.io/acme/jobs/7?utm_source=x",
+                        "https://example.com/careers?gh_jid=7"):
+            body = self.client.get("/jobs/seen", query_string={"url": variant}).get_json()
+            self.assertTrue(body["seen"], variant)
+            self.assertEqual(body["id"], jid)
+            self.assertEqual(body["dedupe_key"], "gh:7")
+            self.assertTrue(body["scored"])
+
+    def test_seen_unknown_and_missing(self):
+        body = self.client.get("/jobs/seen", query_string={
+            "url": "https://boards.greenhouse.io/acme/jobs/8"}).get_json()
+        self.assertFalse(body["seen"])
+        self.assertIsNone(body["id"])
+        self.assertEqual(self.client.get("/jobs/seen").status_code, 400)
+
+    def test_seen_prefers_the_exact_posting_among_shared_keys(self):
+        u1 = "https://jobs.lever.co/acme/1234abcd-1111-2222-3333-444455556666"
+        u2 = "https://jobs.lever.co/acme/1234abcd-9999-8888-7777-666655554444"
+        mk = lambda u: db.upsert_job(url=u, company="Acme", title="Role", description="d" * 200,
+                                     ats_platform="lever", posted_at=None, discovered_by="test",
+                                     fit_score=70, analysis_json="{}")
+        first = mk(u1)
+        # a second retained row under the same truncated key
+        with db.cursor() as conn:
+            cur = conn.execute(
+                "INSERT INTO jobs (url, title, description, ats_platform, status, fit_score, dedupe_key) "
+                "VALUES (?, 'Role', 'd', 'lever', 'applied', 70, ?)", (u2, db.get_job(first)["dedupe_key"]))
+            second = cur.lastrowid
+        for url, want in ((u1, first), (u2, second)):
+            body = self.client.get("/jobs/seen", query_string={"url": url}).get_json()
+            self.assertEqual(body["id"], want, url)
+            self.assertFalse(body["ambiguous"])
+        other = "https://jobs.lever.co/acme/1234abcd-0000-0000-0000-000000000000"
+        body = self.client.get("/jobs/seen", query_string={"url": other}).get_json()
+        self.assertTrue(body["seen"])
+        self.assertIsNone(body["id"])
+
+    # -- write routes: JSON for API callers, redirect for the browser -------
+
+    def test_dismiss_json_and_browser(self):
+        a, b = _job(1), _job(2)
+        resp = self.client.post(f"/jobs/{a}/dismiss", headers=JSON)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json(), {"id": a, "status": "closed"})
+        resp = self.client.post(f"/jobs/{b}/dismiss", headers=BROWSER)
+        self.assertEqual(resp.status_code, 302)
+        self.assertEqual(self.client.post("/jobs/9999/dismiss", headers=JSON).status_code, 404)
+        # the browser flow keeps its old no-op redirect for a missing id
+        self.assertEqual(self.client.post("/jobs/9999/dismiss", headers=BROWSER).status_code, 302)
+
+    def test_outcome_json(self):
+        jid = _job(1)
+        resp = self.client.post(f"/jobs/{jid}/outcome", headers=JSON,
+                                data={"callback": "1", "notes": "phone screen"})
+        self.assertEqual(resp.status_code, 200)
+        row = self.client.get(f"/jobs/{jid}").get_json()
+        self.assertEqual(row["callback"], 1)
+        self.assertEqual(row["notes"], "phone screen")
+        resp = self.client.post(f"/jobs/{jid}/outcome", headers=JSON, data={"rejected": "1"})
+        self.assertEqual(resp.get_json()["status"], "closed")
+        self.assertEqual(self.client.post("/jobs/9999/outcome", headers=JSON).status_code, 404)
+
+    def test_outcome_json_patches_only_the_fields_sent(self):
+        jid = _job(1)
+        self.client.post(f"/jobs/{jid}/outcome", headers=JSON,
+                         data={"referral": "1", "notes": "met at a meetup"})
+        self.client.post(f"/jobs/{jid}/outcome", headers=JSON, data={"callback": "1"})
+        row = self.client.get(f"/jobs/{jid}").get_json()
+        self.assertEqual((row["referral"], row["callback"], row["notes"]),
+                         (1, 1, "met at a meetup"))
+        self.client.post(f"/jobs/{jid}/outcome", headers=JSON, data={"referral": "0"})
+        row = self.client.get(f"/jobs/{jid}").get_json()
+        self.assertEqual((row["referral"], row["callback"]), (0, 1))
+
+    def test_outcome_json_validates(self):
+        jid = _job(1)
+        self.assertEqual(self.client.post(f"/jobs/{jid}/outcome", headers=JSON,
+                                          data={"offer": "maybe"}).status_code, 400)
+        self.assertEqual(self.client.post(f"/jobs/{jid}/outcome", headers=JSON,
+                                          data={}).status_code, 400)
+
+    def test_outcome_save_from_an_old_page_is_refused(self):
+        jid = _job(1)
+        self.client.post(f"/jobs/{jid}/outcome", headers=JSON, data={"rejected": "1", "notes": "n"})
+        # a tab rendered before this release: no shown_* fields
+        resp = self.client.post(f"/jobs/{jid}/outcome", headers=BROWSER, data={"callback": "on"})
+        self.assertEqual(resp.status_code, 302)
+        self.assertIn("stale_form=1", resp.headers["Location"])
+        row = self.client.get(f"/jobs/{jid}").get_json()
+        self.assertEqual((row["rejected"], row["notes"], row["callback"]), (1, "n", 0))
+        self.assertIn("Nothing was saved", self.client.get("/?stale_form=1").get_data(as_text=True))
+
+    def test_expected_url_guards_every_write(self):
+        jid = _job(1)
+        other = "https://boards.greenhouse.io/acme/jobs/2"
+        mine = "https://boards.greenhouse.io/acme/jobs/1?utm_source=agent"
+        for path, data in (("dismiss", {}), ("apply", {}), ("outcome", {"offer": "1"})):
+            resp = self.client.post(f"/jobs/{jid}/{path}", headers=JSON,
+                                    data={**data, "expected_url": other})
+            self.assertEqual(resp.status_code, 409, path)
+            self.assertIn("url", resp.get_json())
+        row = self.client.get(f"/jobs/{jid}").get_json()
+        self.assertEqual((row["status"], row["offer"]), ("discovered", None))
+        resp = self.client.post(f"/jobs/{jid}/dismiss", headers=JSON,
+                                data={"expected_url": mine})
+        self.assertEqual(resp.get_json(), {"id": jid, "status": "closed"})
+
+    def test_guarded_writes_check_the_key_in_the_write_itself(self):
+        # The id now names a different posting by the time the write runs:
+        # what _api_target saw no longer holds, and nothing may be written.
+        jid = _job(1)
+        url = "https://boards.greenhouse.io/acme/jobs/1"
+        for pin in (("gh:999", url), ("gh:1", "https://boards.greenhouse.io/acme/jobs/1?x")):
+            self.assertIsNone(db.patch_outcome(jid, {"offer": True}, pin=pin))
+            self.assertFalse(db.set_status_guarded(jid, "closed", pin))
+            self.assertFalse(db.mark_applied_guarded(jid, "b", pin))
+        row = self.client.get(f"/jobs/{jid}").get_json()
+        self.assertEqual((row["status"], row["offer"]), ("discovered", None))
+        self.assertEqual(db.patch_outcome(jid, {"rejected": True}, pin=("gh:1", url)), "closed")
+        self.assertIsNone(db.patch_outcome(9999, {"offer": True}))
+
+    def test_inbox_save_keeps_a_callback_date_set_by_the_api(self):
+        jid = _job(1)
+        self.client.post(f"/jobs/{jid}/outcome", headers=JSON,
+                         data={"callback": "1", "callback_at": "2026-12-20"})
+        self.client.post(f"/jobs/{jid}/outcome", headers=BROWSER, data={
+            "shown": "1", "shown_referral": "0", "shown_callback": "1",
+            "shown_ghosted": "0", "shown_rejected": "0", "shown_offer": "0",
+            "shown_notes": "", "callback": "on", "notes": "screen went well"})
+        row = self.client.get(f"/jobs/{jid}").get_json()
+        self.assertEqual((row["callback_at"], row["notes"]), ("2026-12-20", "screen went well"))
+
+    def test_cleanup_rechecks_eligibility_at_delete_time(self):
+        stale, acted = _job(1), _job(2)
+        rows = db.list_cleanup_candidates()
+        self.assertEqual(sorted(r["id"] for r in rows), [stale, acted])
+        # the user records an outcome while cleanup's liveness sweep runs
+        self.client.post(f"/jobs/{acted}/outcome", headers=JSON, data={"notes": "recruiter call"})
+        self.assertEqual(db.delete_cleanup_candidates(rows), 1)
+        self.assertEqual(self.client.get(f"/jobs/{acted}").status_code, 200)
+        self.assertEqual(self.client.get(f"/jobs/{stale}").status_code, 404)
+
+    def test_cleanup_skips_a_reused_id(self):
+        old = _job(1)
+        swept = db.list_cleanup_candidates()
+        # the swept row is deleted elsewhere and its id goes to a new posting
+        with db.cursor() as conn:
+            conn.execute("DELETE FROM jobs WHERE id = ?", (old,))
+        new = _job(2)
+        self.assertEqual(new, old)  # SQLite reused the id
+        self.assertEqual(db.delete_cleanup_candidates(swept), 0)
+        self.assertEqual(self.client.get(f"/jobs/{new}").status_code, 200)
+
+    def test_browser_save_never_writes_callback_at_it_did_not_send(self):
+        jid = _job(1)
+        self.client.post(f"/jobs/{jid}/outcome", headers=JSON, data={"callback_at": "2026-12-20"})
+        db.upsert_outcome(jid, callback=True, callback_at=db.KEEP)
+        self.assertEqual(self.client.get(f"/jobs/{jid}").get_json()["callback_at"], "2026-12-20")
+        db.upsert_outcome(jid, callback=True, callback_at=None)  # an explicit clear still clears
+        self.assertIsNone(self.client.get(f"/jobs/{jid}").get_json()["callback_at"])
+
+    def test_stale_inbox_form_does_not_undo_an_api_rejection(self):
+        jid = _job(1)
+        self.client.post(f"/jobs/{jid}/apply", headers=JSON)
+        # the inbox renders the outcome form (nothing recorded yet)...
+        page = self.client.get("/?status=applied").get_data(as_text=True)
+        self.assertIn('name="shown_rejected" value="0"', page)
+        # ...an MCP client records a rejection...
+        self.client.post(f"/jobs/{jid}/outcome", headers=JSON, data={"rejected": "1"})
+        # ...and the user submits the open form, having only ticked callback.
+        self.client.post(f"/jobs/{jid}/outcome", headers=BROWSER, data={
+            "shown": "1", "shown_referral": "0", "shown_callback": "0",
+            "shown_ghosted": "0", "shown_rejected": "0", "shown_offer": "0",
+            "shown_notes": "", "callback": "on", "notes": ""})
+        row = self.client.get(f"/jobs/{jid}").get_json()
+        self.assertEqual((row["rejected"], row["callback"], row["status"]), (1, 1, "closed"))
+
+    def test_inbox_form_can_still_untick_and_edit_notes(self):
+        jid = _job(1)
+        self.client.post(f"/jobs/{jid}/outcome", headers=JSON, data={"referral": "1", "notes": "a"})
+        self.client.post(f"/jobs/{jid}/outcome", headers=BROWSER, data={
+            "shown": "1", "shown_referral": "1", "shown_callback": "0",
+            "shown_ghosted": "0", "shown_rejected": "0", "shown_offer": "0",
+            "shown_notes": "a", "notes": "b"})
+        row = self.client.get(f"/jobs/{jid}").get_json()
+        self.assertEqual((row["referral"], row["notes"]), (0, "b"))
+
+    def test_ids_beyond_sqlite_range_are_404_not_500(self):
+        big = 2**63
+        self.assertEqual(self.client.get(f"/jobs/{big}").status_code, 404)
+        self.assertEqual(self.client.get(f"/jobs/{big - 1}").status_code, 404)
+        for path in ("dismiss", "apply", "outcome"):
+            resp = self.client.post(f"/jobs/{big}/{path}", headers=JSON, data={"offer": "1"})
+            self.assertEqual(resp.status_code, 404, path)
+
+    def test_expected_url_must_match_the_full_uuid(self):
+        u1 = "https://jobs.lever.co/acme/1234abcd-1111-2222-3333-444455556666"
+        u2 = "https://jobs.lever.co/acme/1234abcd-9999-8888-7777-666655554444"
+        jid = db.upsert_job(url=u1, company="Acme", title="Role", description="d" * 200,
+                            ats_platform="lever", posted_at=None, discovered_by="test",
+                            fit_score=70, analysis_json="{}")
+        # the truncated keys collide: the key is known, but no row is u2's posting...
+        seen = self.client.get("/jobs/seen", query_string={"url": u2}).get_json()
+        self.assertEqual((seen["seen"], seen["id"]), (True, None))
+        # ...but a write aimed at the other posting is refused
+        resp = self.client.post(f"/jobs/{jid}/dismiss", headers=JSON, data={"expected_url": u2})
+        self.assertEqual(resp.status_code, 409)
+        resp = self.client.post(f"/jobs/{jid}/dismiss", headers=JSON, data={"expected_url": u1})
+        self.assertEqual(resp.status_code, 200)
+
+    def test_tracking_uuids_are_not_the_posting_uuid(self):
+        uuid_a = "1234abcd-1111-2222-3333-444455556666"
+        uuid_b = "99999999-8888-7777-6666-555544443333"
+        stored = f"https://jobs.ashbyhq.com/acme/{uuid_a}"
+        jid = db.upsert_job(url=stored, company="Acme", title="Role", description="d" * 200,
+                            ats_platform="ashby", posted_at=None, discovered_by="test",
+                            fit_score=70, analysis_json="{}")
+        wrapper = f"https://acme.example/careers?utm_source={uuid_b}&ashby_jid={uuid_a}"
+        resp = self.client.post(f"/jobs/{jid}/dismiss", headers=JSON, data={"expected_url": wrapper})
+        self.assertEqual(resp.status_code, 200, resp.get_json())
+
+    def test_uuids_are_compared_only_for_truncated_keys(self):
+        jid = _job(7)
+        a = "https://acme.example/careers/1234abcd-1111-2222-3333-444455556666?gh_jid=7"
+        b = "https://acme.example/jobs/99999999-8888-7777-6666-555544443333?gh_jid=7"
+        for url in (a, b):
+            resp = self.client.post(f"/jobs/{jid}/outcome", headers=JSON,
+                                    data={"notes": "x", "expected_url": url})
+            self.assertEqual(resp.status_code, 200, url)
+
+    def test_unparseable_stored_url_does_not_crash_the_guard(self):
+        odd = "https://[example.com/job"
+        jid = db.upsert_job(url=odd, company="Acme", title="Role", description="d" * 200,
+                            ats_platform=None, posted_at=None, discovered_by="test",
+                            fit_score=70, analysis_json="{}")
+        resp = self.client.post(f"/jobs/{jid}/dismiss", headers=JSON, data={"expected_url": odd})
+        self.assertEqual(resp.status_code, 200)
+
+    def test_apply_losing_to_a_rejection_says_so(self):
+        jid = _job(1)
+        url = "https://boards.greenhouse.io/acme/jobs/1"
+        real = db.mark_applied_guarded
+        def reject_first(job_id, branch, pin=None):
+            # the rejection commits between the handler's check and its write
+            db.patch_outcome(job_id, {"rejected": True})
+            return real(job_id, branch, pin)
+        db.mark_applied_guarded = reject_first
+        try:
+            resp = self.client.post(f"/jobs/{jid}/apply", headers=JSON, data={"expected_url": url})
+        finally:
+            db.mark_applied_guarded = real
+        self.assertEqual(resp.status_code, 409)
+        self.assertIn("rejection", resp.get_json()["error"])
+
+    def test_write_is_pinned_to_the_checked_row(self):
+        # Two postings share a truncated key; the checked row is deleted and
+        # its id reused by the other before the write commits.
+        u1 = "https://jobs.lever.co/acme/1234abcd-1111-2222-3333-444455556666"
+        u2 = "https://jobs.lever.co/acme/1234abcd-9999-8888-7777-666655554444"
+        mk = lambda u: db.upsert_job(url=u, company="Acme", title="Role", description="d" * 200,
+                                     ats_platform="lever", posted_at=None, discovered_by="test",
+                                     fit_score=70, analysis_json="{}")
+        jid = mk(u1)
+        pin = (db.get_job(jid)["dedupe_key"], u1)
+        with db.cursor() as conn:
+            conn.execute("DELETE FROM jobs WHERE id = ?", (jid,))
+        self.assertEqual(mk(u2), jid)              # same id, same truncated key
+        self.assertFalse(db.set_status_guarded(jid, "closed", pin))
+        self.assertIsNone(db.patch_outcome(jid, {"offer": True}, pin=pin))
+        self.assertFalse(db.mark_applied_guarded(jid, "b", pin))
+        self.assertEqual(db.get_job(jid)["status"], "discovered")
+
+    def test_apply_refuses_over_a_recorded_rejection(self):
+        jid = _job(1)
+        self.client.post(f"/jobs/{jid}/outcome", headers=JSON, data={"rejected": "1"})
+        resp = self.client.post(f"/jobs/{jid}/apply", headers=JSON)
+        self.assertEqual(resp.status_code, 409)
+        self.assertIn("rejection", resp.get_json()["error"])
+        self.assertEqual(self.client.get(f"/jobs/{jid}").get_json()["status"], "closed")
+        self.assertFalse(db.mark_applied_guarded(jid, "b"))  # the SQL guard holds too
+
+    def test_apply_only_from_open_jobs(self):
+        jid = _job(1)
+        self.assertEqual(self.client.post(f"/jobs/{jid}/apply", headers=JSON,
+                                          data={"branch": "b1"}).status_code, 200)
+        again = self.client.post(f"/jobs/{jid}/apply", headers=JSON, data={"branch": "b2"})
+        self.assertEqual(again.status_code, 409)
+        self.assertEqual(again.get_json()["branch"], "b1")      # not rewritten
+        other = _job(2)
+        self.client.post(f"/jobs/{other}/dismiss", headers=JSON)
+        late = self.client.post(f"/jobs/{other}/apply", headers=JSON)
+        self.assertEqual(late.status_code, 409)                  # the dismissal stands
+        self.assertEqual(self.client.get(f"/jobs/{other}").get_json()["status"], "closed")
+        self.assertFalse(db.mark_applied_guarded(other, "b"))   # and in SQL too
+
+    def test_apply_json_and_second_apply_keeps_outcome(self):
+        jid = _job(1)
+        resp = self.client.post(f"/jobs/{jid}/apply", headers=JSON)
+        self.assertEqual(resp.get_json(), {"id": jid, "status": "applied"})
+        self.client.post(f"/jobs/{jid}/outcome", headers=JSON,
+                         data={"callback": "1", "referral": "1"})
+        self.client.post(f"/jobs/{jid}/apply", headers=BROWSER)
+        row = self.client.get(f"/jobs/{jid}").get_json()
+        self.assertEqual((row["callback"], row["referral"]), (1, 1))
+        self.assertEqual(self.client.post("/jobs/9999/apply", headers=JSON).status_code, 404)
+        self.assertEqual(self.client.post(f"/jobs/{jid}/apply", headers=BROWSER).status_code, 302)
+
+
+if __name__ == "__main__":
+    unittest.main()

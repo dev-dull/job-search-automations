@@ -51,6 +51,14 @@
         ({{ cleanup_summary.age }} aged out, {{ cleanup_summary.dead }} dead links).
       </div>
     {% endif %}
+    {% if stale_form %}
+      <div class="cleanup-summary">
+        Nothing was saved: that outcome form came from an older version of
+        this page. Reload the page; if the job is still listed under Applied,
+        enter the outcome again. (If it's gone from that list, an outcome
+        recorded since, such as a rejection, has closed it.)
+      </div>
+    {% endif %}
   </header>
 
   <main>
@@ -144,6 +152,13 @@
             <details class="outcome-form">
               <summary>Outcome</summary>
               <form method="post" action="/jobs/{{ job.id }}/outcome">
+                {# What this form showed, so the save changes only what the user
+                   edited: an API client may have recorded something since. #}
+                <input type="hidden" name="shown" value="1">
+                {% for f in ('referral', 'callback', 'ghosted', 'rejected', 'offer') %}
+                <input type="hidden" name="shown_{{ f }}" value="{{ 1 if job[f] else 0 }}">
+                {% endfor %}
+                <input type="hidden" name="shown_notes" value="{{ job.notes or '' }}">
                 <label><input type="checkbox" name="referral" {{ 'checked' if job.referral }}> referral</label>
                 <label><input type="checkbox" name="callback" {{ 'checked' if job.callback }}> callback</label>
                 <label><input type="checkbox" name="ghosted" {{ 'checked' if job.ghosted }}> ghosted</label>

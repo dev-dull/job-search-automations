@@ -92,6 +92,14 @@ CREATE TABLE IF NOT EXISTS settings (
 """
 
 
+# An outcomes row that records something the user (or an API client acting
+# for them) entered. Rows like this are never deleted by cleanup or by the
+# startup duplicate merge.
+_OUTCOME_HAS_DATA = """(o.callback != 0 OR o.offer != 0 OR o.referral != 0
+    OR o.rejected != 0 OR o.ghosted != 0
+    OR COALESCE(o.notes, '') != '' OR o.callback_at IS NOT NULL)"""
+
+
 def get_conn():
     # WAL allows one writer at a time; the web app, poller-driven scoring, and
     # rescore.py can all hold it. The default 5s busy timeout let a long poller
@@ -147,19 +155,23 @@ def init_db():
             conn.execute("UPDATE jobs SET dedupe_key = ? WHERE id = ?", (key, r["id"]))
 
     # Merge rows the re-key just made collide (the resurrection duplicates).
-    # Keep the row carrying workflow state (applied/closed — the user's
-    # decision), else the oldest; drop the rest. If MULTIPLE rows carry
-    # workflow state, leave them alone rather than destroy user data.
+    # Keep the row carrying the user's data (applied/closed status, or any
+    # recorded outcome such as a callback date an API client set on an open
+    # row), else the oldest; drop the rest. If MULTIPLE rows carry user data,
+    # leave them alone rather than destroy any of it.
     dupes = conn.execute(
         "SELECT dedupe_key FROM jobs WHERE dedupe_key IS NOT NULL "
         "GROUP BY dedupe_key HAVING COUNT(*) > 1"
     ).fetchall()
     for d in dupes:
         rows = conn.execute(
-            "SELECT id, status FROM jobs WHERE dedupe_key = ? ORDER BY id",
+            f"""SELECT j.id, j.status, EXISTS (SELECT 1 FROM outcomes o
+                    WHERE o.job_id = j.id AND {_OUTCOME_HAS_DATA}) AS has_outcome
+                FROM jobs j WHERE j.dedupe_key = ? ORDER BY j.id""",
             (d["dedupe_key"],),
         ).fetchall()
-        with_state = [r for r in rows if r["status"] in ("applied", "closed")]
+        with_state = [r for r in rows
+                      if r["status"] in ("applied", "closed") or r["has_outcome"]]
         if len(with_state) > 1:
             continue
         keep = (with_state[0] if with_state else rows[0])["id"]
@@ -269,20 +281,47 @@ def get_job_by_url(url):
         return dict(row) if row else None
 
 
-def list_jobs(*, statuses=None, order="rank_score DESC NULLS LAST"):
+def list_jobs(*, statuses=None, order="rank_score DESC NULLS LAST",
+              gated=None, since=None):
+    """Rows joined with their outcome. Optional filters: `statuses` (list),
+    `gated` (bool), and `since` (a UTC datetime; rows discovered at or after
+    it). `discovered_at` is SQLite's CURRENT_TIMESTAMP text, UTC
+    'YYYY-MM-DD HH:MM:SS', so a same-format string compares correctly."""
     sql = """
         SELECT j.*, o.referral, o.callback, o.callback_at, o.ghosted, o.rejected, o.offer, o.notes
         FROM jobs j
         LEFT JOIN outcomes o ON o.job_id = j.id
     """
-    params = []
+    where, params = [], []
     if statuses:
         placeholders = ",".join(["?"] * len(statuses))
-        sql += f" WHERE j.status IN ({placeholders})"
+        where.append(f"j.status IN ({placeholders})")
         params.extend(statuses)
+    if gated is not None:
+        where.append("COALESCE(j.gated, 0) = ?")
+        params.append(1 if gated else 0)
+    if since is not None:
+        where.append("j.discovered_at >= ?")
+        # isoformat keeps fractional seconds and 4-digit years; for whole
+        # seconds it's the same text as SQLite's CURRENT_TIMESTAMP.
+        params.append(since.isoformat(sep=" "))
+    if where:
+        sql += " WHERE " + " AND ".join(where)
     sql += f" ORDER BY {order}"
     with cursor() as conn:
         return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+
+def get_jobs_by_dedupe_key(key):
+    """Every row with this dedupe key, lowest id first. Usually one; more when
+    startup kept several rows that each carry user data, or when two postings
+    share a truncated Ashby/Lever/Rippling key."""
+    if not key:
+        return []
+    with cursor() as conn:
+        return [dict(r) for r in conn.execute(
+            "SELECT id, url, status, fit_score FROM jobs WHERE dedupe_key = ? "
+            "ORDER BY id", (key,)).fetchall()]
 
 
 def update_status(job_id, status):
@@ -342,25 +381,133 @@ def status_counts():
 # Outcomes
 # ---------------------------------------------------------------------------
 
-def upsert_outcome(job_id, *, referral=False, callback=False, callback_at=None,
-                   ghosted=False, rejected=False, offer=False, notes=""):
+def ensure_outcome(job_id):
+    """Create an empty outcomes row if none exists; never touch an existing
+    one. (upsert_outcome overwrites every field, so calling it just to make
+    the row exist would wipe a recorded callback/referral on a second Apply.)"""
     with cursor() as conn:
         conn.execute(
-            """
+            "INSERT INTO outcomes (job_id, updated_at) VALUES (?, CURRENT_TIMESTAMP) "
+            "ON CONFLICT(job_id) DO NOTHING", (job_id,))
+
+
+OUTCOME_FLAGS = ("referral", "callback", "ghosted", "rejected", "offer")
+OUTCOME_FIELDS = OUTCOME_FLAGS + ("callback_at", "notes")
+
+
+def patch_outcome(job_id, fields, pin=None):
+    """Set only the given outcome fields, in one statement, leaving the rest
+    as recorded. Unlike upsert_outcome (the inbox form, which sends every
+    field), two concurrent patches touching different fields can't erase
+    each other. A rejection also closes the job, in the same transaction.
+
+    With `pin` (the (dedupe_key, url) the caller checked), the write applies
+    only if job `job_id` is still that exact row, checked in the same
+    statement that writes. Returns the job's resulting status, or None when
+    nothing was written (no such job, or the id now names another posting)."""
+    cols = [c for c in OUTCOME_FIELDS if c in fields]
+    if not cols:
+        return None
+    values = [int(bool(fields[c])) if c in OUTCOME_FLAGS else fields[c] for c in cols]
+    names = ", ".join(cols)
+    marks = ", ".join("?" for _ in cols)
+    updates = ", ".join(f"{c} = excluded.{c}" for c in cols)
+    guard, guard_args = _job_guard(job_id, pin)
+    with cursor() as conn:
+        # INSERT ... SELECT ... WHERE: the row is written only if the guard
+        # holds at that moment. The first write takes SQLite's write lock,
+        # so nothing can delete or re-key the job before the commit.
+        cur = conn.execute(
+            f"INSERT INTO outcomes (job_id, {names}, updated_at) "
+            f"SELECT ?, {marks}, CURRENT_TIMESTAMP WHERE {guard} "
+            f"ON CONFLICT(job_id) DO UPDATE SET {updates}, updated_at = CURRENT_TIMESTAMP",
+            [job_id, *values, *guard_args])
+        if cur.rowcount == 0:
+            return None
+        if fields.get("rejected"):
+            conn.execute("UPDATE jobs SET status = 'closed' WHERE id = ?", (job_id,))
+        return conn.execute("SELECT status FROM jobs WHERE id = ?", (job_id,)).fetchone()["status"]
+
+
+def _job_guard(job_id, pin):
+    """SQL condition: job `job_id` exists and, with `pin`, is still the row
+    that was checked: same dedupe key and same stored url. The url pins the
+    exact posting (it's UNIQUE), where the key alone can be shared by two
+    postings whose UUIDs start alike (Ashby/Lever/Rippling keys are
+    truncated) and an id can be reused after a delete."""
+    if pin is None:
+        return "EXISTS (SELECT 1 FROM jobs WHERE id = ?)", [job_id]
+    key, url = pin
+    return ("EXISTS (SELECT 1 FROM jobs WHERE id = ? AND dedupe_key = ? AND url = ?)",
+            [job_id, key, url])
+
+
+def _pin_sql(pin):
+    """WHERE suffix + args binding an UPDATE on jobs to the checked row."""
+    if pin is None:
+        return "", []
+    return " AND dedupe_key = ? AND url = ?", list(pin)
+
+
+def set_status_guarded(job_id, status, pin=None):
+    """update_status for API callers: one statement, and only if the job is
+    still the row the caller checked (`pin`). Returns True if updated."""
+    extra, extra_args = _pin_sql(pin)
+    with cursor() as conn:
+        return conn.execute(f"UPDATE jobs SET status = ? WHERE id = ?{extra}",
+                            [status, job_id, *extra_args]).rowcount == 1
+
+
+def mark_applied_guarded(job_id, branch, pin=None):
+    """mark_applied plus the outcomes row, for API callers: both in one
+    transaction, and only if the job is still the row the caller checked
+    (`pin`). Returns True if the job was marked."""
+    extra, extra_args = _pin_sql(pin)
+    # Only from the discovery pipeline, as the inbox's Apply button allows:
+    # a delayed or retried Apply must not overrule a later dismissal, rewrite
+    # an existing application's branch and timestamp, or reopen a job a
+    # rejection closed.
+    sql = ("UPDATE jobs SET status = 'applied', applied_at = CURRENT_TIMESTAMP, "
+           "branch = ? WHERE id = ? AND status IN ('discovered', 'ranked') "
+           "AND NOT EXISTS (SELECT 1 FROM outcomes o "
+           f"WHERE o.job_id = jobs.id AND o.rejected != 0){extra}")
+    args = [branch, job_id, *extra_args]
+    with cursor() as conn:
+        if conn.execute(sql, args).rowcount != 1:
+            return False
+        conn.execute(
+            "INSERT INTO outcomes (job_id, updated_at) VALUES (?, CURRENT_TIMESTAMP) "
+            "ON CONFLICT(job_id) DO NOTHING", (job_id,))
+        return True
+
+
+KEEP = object()  # upsert_outcome: leave this field as recorded
+
+
+def upsert_outcome(job_id, *, referral=False, callback=False, callback_at=None,
+                   ghosted=False, rejected=False, offer=False, notes=""):
+    """Replace the outcome (the inbox form). callback_at=KEEP leaves the
+    recorded date untouched, in the same statement: the form doesn't show
+    that field, and an API client may set it at any moment."""
+    keep_date = callback_at is KEEP
+    date_update = "" if keep_date else "callback_at = excluded.callback_at,"
+    with cursor() as conn:
+        conn.execute(
+            f"""
             INSERT INTO outcomes (job_id, referral, callback, callback_at,
                                   ghosted, rejected, offer, notes, updated_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
             ON CONFLICT(job_id) DO UPDATE SET
                 referral = excluded.referral,
                 callback = excluded.callback,
-                callback_at = excluded.callback_at,
+                {date_update}
                 ghosted = excluded.ghosted,
                 rejected = excluded.rejected,
                 offer = excluded.offer,
                 notes = excluded.notes,
                 updated_at = CURRENT_TIMESTAMP
             """,
-            (job_id, int(referral), int(callback), callback_at,
+            (job_id, int(referral), int(callback), None if keep_date else callback_at,
              int(ghosted), int(rejected), int(offer), notes),
         )
 
@@ -623,22 +770,43 @@ def set_setting(key, value):
 # Cleanup helpers
 # ---------------------------------------------------------------------------
 
+# A row cleanup may delete: still in the discovery pipeline and with no
+# recorded outcome data. Used both to list candidates and again at delete
+# time, because the liveness sweep between the two can take a while and the
+# user (or an API client) may act on a row in the meantime.
+_CLEANUP_ELIGIBLE = f"""
+    j.status IN ('discovered', 'ranked')
+    AND NOT EXISTS (
+        SELECT 1 FROM outcomes o WHERE o.job_id = j.id AND {_OUTCOME_HAS_DATA})
+"""
+
+
 def list_cleanup_candidates():
     """Rows eligible for stale-cleanup: not applied, not closed, no recorded
     outcome data. Returns id, url, discovered_at."""
     with cursor() as conn:
         return [dict(r) for r in conn.execute(
-            """
-            SELECT j.id, j.url, j.discovered_at
-            FROM jobs j
-            LEFT JOIN outcomes o ON o.job_id = j.id
-            WHERE j.status IN ('discovered', 'ranked')
-              AND (o.job_id IS NULL OR
-                   (o.callback = 0 AND o.offer = 0 AND o.referral = 0
-                    AND o.rejected = 0 AND o.ghosted = 0
-                    AND COALESCE(o.notes, '') = ''))
-            """
+            f"SELECT j.id, j.url, j.discovered_at FROM jobs j WHERE {_CLEANUP_ELIGIBLE}"
         ).fetchall()]
+
+
+def delete_cleanup_candidates(rows):
+    """Delete the swept rows that are still the same postings and still
+    eligible. Each delete matches id, url and discovered_at, so a row whose
+    id was reused for a new posting after the sweep is left alone; the
+    eligibility check sits in the same statement."""
+    if not rows:
+        return 0
+    deleted = 0
+    with cursor() as conn:
+        for r in rows:
+            # Eligibility correlated to this row (alias j), not a rebuilt
+            # list of every eligible id per delete.
+            deleted += conn.execute(
+                f"DELETE FROM jobs AS j WHERE j.id = ? AND j.url = ? "
+                f"AND j.discovered_at IS ? AND {_CLEANUP_ELIGIBLE}",
+                (r["id"], r["url"], r["discovered_at"])).rowcount
+    return deleted
 
 
 def delete_jobs(job_ids):
