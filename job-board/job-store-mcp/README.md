@@ -21,6 +21,7 @@ needs no Anthropic key, and never opens the SQLite file.
 | `dismiss_job` | write | close a posting |
 | `record_outcome` | write | referral / callback / ghosted / rejected / offer / notes; only the fields given change |
 | `mark_applied` | write | record that the user applied |
+| `submit_posting` | **paid** | add a posting and score it; capped per day (see below) |
 
 The writes only record decisions the user made, and **none of them can be
 undone through the API**, so they're annotated destructive (and not
@@ -35,8 +36,36 @@ every write and refuses rather than lose those guarantees. While the MCP server
 is enabled, **don't roll the job-store back** below that release: a rollback
 that lands between the check and the write would get a full-replace write.
 
-Deliberately absent: paid scoring, adding or editing companies, the
+Deliberately absent: re-scoring (`force`), adding or editing companies, the
 `/admin/*` routes, and anything that applies to a job.
+
+### Adding postings: `submit_posting` (#98)
+
+Takes `url`, `title`, `description` (the posting's full text) and optionally
+`company`, and adds the posting to the board through the job-store's
+`POST /jobs/score`. That makes **one paid scoring call**, so:
+
+- **It dedupes first.** If the board already holds a scored posting for that
+  URL (by its dedupe key), it returns that result with `spent: false` and costs
+  nothing. It never sends `force`, `fit_score` or `analysis`, so it can't
+  trigger a re-score or plant a score.
+- **It refuses ambiguous URLs.** If the URL's key belongs only to a *different*
+  posting, or to several, the job-store would merge the new posting into the
+  wrong row. Add those by hand.
+- **It validates before paying.** It needs an http(s) URL, a title, and
+  100-30,000 characters of description. Shorter text wouldn't be scored, and
+  the limit bounds what one call costs.
+- **It's capped.** `MCP_MAX_SUBMISSIONS_PER_DAY` (default **10**) limits paid
+  submissions per rolling 24 hours. `-1` is uncapped, and `0` removes the tool.
+  Cache hits and submissions refused before reaching the job-store don't
+  count. One that reaches the job-store counts even if scoring then fails,
+  because a failed scoring call can still be billed. The cap lives in this process: it resets on restart
+  and doesn't cover the poller, plugin or overnight agent. A job-store-side
+  budget for every producer is the stronger guard and is still to come.
+- **It's audited.** Each attempt (paid, cached or refused) writes an
+  `event: submit` line with the URL, title, description length and the
+  remaining allowance. The posting text itself isn't logged.
+- Submitted postings are recorded as `discovered_by: mcp:<client name>`.
 
 ## Safety
 
@@ -71,6 +100,7 @@ bypasses it. Keep both on a trusted network.
 | `MCP_ALLOWED_HOSTS` | empty | comma list of accepted `Host` values (`name:*` matches any port); empty skips the Host check |
 | `MCP_ALLOWED_ORIGINS` | empty | browser origins allowed to call it; leave empty |
 | `MCP_MAX_WRITES_PER_HOUR` | `20` | |
+| `MCP_MAX_SUBMISSIONS_PER_DAY` | `10` | paid `submit_posting` calls per rolling 24 h; `-1` uncapped, `0` disables the tool |
 | `MCP_MAX_FAILED_AUTH` | `10` | |
 | `MCP_FAILED_AUTH_WINDOW_SEC` | `300` | |
 | `PORT` | `8080` | |

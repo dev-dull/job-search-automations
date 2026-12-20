@@ -27,6 +27,9 @@ import urllib.parse
 import urllib.request
 
 DEFAULT_TIMEOUT_SEC = 30
+# A submission waits for the job-store's paid scoring call, which can take
+# well over the read timeout (the poller allows 120 s).
+SUBMIT_TIMEOUT_SEC = 180
 USER_AGENT = "job-store-mcp/0.1"
 
 
@@ -64,7 +67,9 @@ class JobStoreClient:
     # -- plumbing --------------------------------------------------------------
 
     def _request(self, method: str, path: str, *, params: dict | None = None,
-                 form: dict | None = None):
+                 form: dict | None = None, json_body: dict | None = None,
+                 timeout: float | None = None,
+                 check_hint: str = "check with get_job before retrying"):
         url = self.base_url + path
         if params:
             clean = {k: v for k, v in params.items() if v is not None}
@@ -75,9 +80,12 @@ class JobStoreClient:
         if form is not None:
             data = urllib.parse.urlencode(form).encode()
             headers["Content-Type"] = "application/x-www-form-urlencoded"
+        elif json_body is not None:
+            data = json.dumps(json_body).encode()
+            headers["Content-Type"] = "application/json"
         req = urllib.request.Request(url, data=data, method=method, headers=headers)
         try:
-            with self._opener.open(req, timeout=self.timeout) as resp:
+            with self._opener.open(req, timeout=timeout or self.timeout) as resp:
                 body = resp.read()
         except urllib.error.HTTPError as err:
             with err:
@@ -95,13 +103,12 @@ class JobStoreClient:
             if method == "POST":
                 raise JobStoreError(
                     f"no complete answer from the job-store ({type(err).__name__}); "
-                    "the write may or may not have happened: check with get_job "
-                    "before retrying") from None
+                    f"the write may or may not have happened: {check_hint}") from None
             raise JobStoreError(f"job-store unreachable: {err}") from None
         # A write answers with a JSON receipt ({"id", "status"}); anything
         # else means we can't tell whether it committed. Say so for POSTs.
-        uncertain = ("; the write may or may not have happened: check with "
-                     "get_job before retrying") if method == "POST" else ""
+        uncertain = ("; the write may or may not have happened: "
+                     + check_hint) if method == "POST" else ""
         if not body:
             if method == "POST":
                 raise JobStoreError("job-store sent an empty answer" + uncertain)
@@ -151,12 +158,34 @@ class JobStoreClient:
         return self._request("POST", f"/jobs/{int(job_id)}/outcome",
                              form={**fields, "expected_url": expected_url})
 
+    def submit(self, *, url: str, title: str, description: str,
+               company: str | None, discovered_by: str):
+        """POST /jobs/score: store the posting and score it (one paid call,
+        unless the job-store already holds a score for this exact URL)."""
+        return self._request(
+            "POST", "/jobs/score", timeout=SUBMIT_TIMEOUT_SEC,
+            json_body=_submit_payload(url, title, description, company, discovered_by),
+            check_hint="check with is_seen before submitting it again")
+
     def mark_applied(self, job_id: int, expected_url: str, branch: str | None = None):
         self._require_write_api()
         form = {"expected_url": expected_url}
         if branch:
             form["branch"] = branch
         return self._request("POST", f"/jobs/{int(job_id)}/apply", form=form)
+
+
+# -- submissions (paid) ------------------------------------------------------
+
+def _submit_payload(url, title, description, company, discovered_by):
+    """The only fields a submission sends. Never `force` (re-scoring a known
+    posting is the main way to waste money) and never `fit_score`/`analysis`
+    (the job-store would store a caller-supplied score as if it were real)."""
+    payload = {"url": url, "title": title, "description": description,
+               "discovered_by": discovered_by}
+    if company:
+        payload["company"] = company
+    return payload
 
 
 def _error_message(err: urllib.error.HTTPError) -> str:

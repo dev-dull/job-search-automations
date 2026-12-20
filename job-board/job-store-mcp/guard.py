@@ -39,6 +39,8 @@ class Settings:
     max_failed_auth: int = 10
     failed_auth_window_sec: int = 300
     max_writes_per_hour: int = 20
+    # Paid submissions per rolling 24 hours: -1 uncapped, 0 tool disabled.
+    max_submissions_per_day: int = 10
     allowed_hosts: tuple[str, ...] = ()
     allowed_origins: tuple[str, ...] = ()
     port: int = 8080
@@ -60,6 +62,7 @@ class Settings:
             max_failed_auth=_positive_int(env, "MCP_MAX_FAILED_AUTH", 10),
             failed_auth_window_sec=_positive_int(env, "MCP_FAILED_AUTH_WINDOW_SEC", 300),
             max_writes_per_hour=_positive_int(env, "MCP_MAX_WRITES_PER_HOUR", 20),
+            max_submissions_per_day=_cap_int(env, "MCP_MAX_SUBMISSIONS_PER_DAY", 10),
             allowed_hosts=_csv(env.get("MCP_ALLOWED_HOSTS", "")),
             allowed_origins=_csv(env.get("MCP_ALLOWED_ORIGINS", "")),
             port=_positive_int(env, "PORT", 8080),
@@ -76,6 +79,20 @@ def _positive_int(env, name, default):
         raise SystemExit(f"{name} must be an integer, got {raw!r}") from None
     if value < 1:
         raise SystemExit(f"{name} must be at least 1, got {value}")
+    return value
+
+
+def _cap_int(env, name, default):
+    """A cap where -1 means no limit and 0 means none allowed."""
+    raw = env.get(name, "")
+    if raw == "":
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        raise SystemExit(f"{name} must be an integer, got {raw!r}") from None
+    if value < -1:
+        raise SystemExit(f"{name} must be -1 (uncapped), 0 (off) or a positive number, got {value}")
     return value
 
 
@@ -107,6 +124,11 @@ class SlidingWindow:
             now = self._clock()
             self._trim(now)
             self._events.append(now)
+
+    def remaining(self) -> int:
+        with self._lock:
+            self._trim(self._clock())
+            return max(0, self.limit - len(self._events))
 
     def try_add(self) -> bool:
         """Record an event if there's room; False (and nothing recorded) if not."""
@@ -164,12 +186,14 @@ async def _json_response(send, status, payload, extra_headers=()):
 
 
 def audit(tool: str, args: dict, *, ok: bool, client: str | None,
-          detail: str | None = None, stream=None) -> None:
-    """One JSON line per write. Arguments are the tool's own (job ids, outcome
-    flags, notes); nothing secret passes through a tool call."""
+          detail: str | None = None, stream=None, event: str = "write",
+          **extra) -> None:
+    """One JSON line per write or submission. Arguments are the tool's own
+    (job ids, outcome flags, notes, URLs); nothing secret passes through a
+    tool call. Posting text is not logged, only its length."""
     record = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-              "event": "write", "tool": tool, "args": args, "ok": ok,
-              "client": client}
+              "event": event, "tool": tool, "args": args, "ok": ok,
+              "client": client, **extra}
     if detail:
         record["detail"] = detail
     print(json.dumps(record, sort_keys=True), file=stream or sys.stdout, flush=True)

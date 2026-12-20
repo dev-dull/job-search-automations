@@ -23,6 +23,7 @@ import guard  # noqa: E402
 from jobstore import JobStoreError  # noqa: E402
 
 U = "https://boards.greenhouse.io/acme/jobs/1"
+DESC = "A synthetic posting for a platform engineer at Acme. " * 4
 READS = {"search_inbox", "get_job", "get_score", "is_seen", "list_companies"}
 WRITES = {"dismiss_job", "record_outcome", "mark_applied"}
 
@@ -47,8 +48,16 @@ class FakeClient:
     def get_score(self, url):
         return None
 
+    seen_answer = {"seen": False}
+
     def seen(self, url):
-        return {"seen": False}
+        return dict(self.seen_answer)
+
+    def submit(self, **kw):
+        self.calls.append(("submit", kw))
+        return {"id": 42, "status": "ranked", "rank_score": 71.5, "fit_score": 80,
+                "analysis": {"desirability_score": 65, "candidate_explanation": "fits",
+                             "gate_failures": []}}
 
     def companies(self):
         return [{"id": 1, "name": "Acme", "deny_list": ["x"]}]
@@ -86,7 +95,10 @@ class ServerTest(unittest.TestCase):
 
     def test_tools_and_annotations(self):
         tools = {t.name: t for t in asyncio.run(self.srv.list_tools())}
-        self.assertEqual(set(tools), READS | WRITES)
+        self.assertEqual(set(tools), READS | WRITES | {"submit_posting"})
+        sub = tools["submit_posting"].annotations
+        self.assertEqual((sub.read_only_hint, sub.idempotent_hint, sub.open_world_hint),
+                         (False, False, True))
         for name in READS:
             self.assertTrue(tools[name].annotations.read_only_hint, name)
             self.assertFalse(tools[name].annotations.destructive_hint, name)
@@ -98,7 +110,7 @@ class ServerTest(unittest.TestCase):
 
     def test_no_scoring_company_or_admin_tools(self):
         names = " ".join(t.name for t in asyncio.run(self.srv.list_tools()))
-        for word in ("score_job", "submit", "add_company", "cleanup", "rerank", "apply_to"):
+        for word in ("score_job", "force", "add_company", "cleanup", "rerank", "apply_to"):
             self.assertNotIn(word, names)
 
     def test_search_inbox_trims_rows_and_passes_filters(self):
@@ -173,6 +185,117 @@ class ServerTest(unittest.TestCase):
     def test_get_score_unscored(self):
         result, _ = self.call("get_score", {"url": "https://example.com/j"})
         self.assertEqual(result.structured_content, {"scored": False, "url": "https://example.com/j"})
+
+
+@unittest.skipIf(mcp is None, "MCP SDK not installed")
+class SubmitPostingTest(unittest.TestCase):
+    URL = "https://boards.greenhouse.io/acme/jobs/77"
+
+    def build(self, per_day=2):
+        import server
+        self.client = FakeClient()
+        self.srv = server.build_server(self.client, guard.SlidingWindow(20, 3600),
+                                       submissions_per_day=per_day)
+
+    def submit(self, **over):
+        args = {"url": self.URL, "title": "Platform Engineer", "description": DESC,
+                "company": "Acme", **over}
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            try:
+                result = asyncio.run(self.srv.call_tool("submit_posting", args))
+                err = None
+            except Exception as e:  # ToolError
+                result, err = None, e
+        audit = [json.loads(l) for l in out.getvalue().splitlines() if l.strip()]
+        return result, err, audit
+
+    def test_new_posting_is_submitted_without_force_or_scores(self):
+        self.build()
+        result, err, audit = self.submit()
+        self.assertIsNone(err)
+        kind, kw = self.client.calls[-1]
+        self.assertEqual(kind, "submit")
+        self.assertEqual(kw["url"], self.URL)
+        self.assertTrue(kw["discovered_by"].startswith("mcp:"))
+        out = result.structured_content
+        self.assertEqual((out["id"], out["spent"], out["submissions_left"]), (42, True, 1))
+        self.assertEqual(audit[0]["event"], "submit")
+        self.assertEqual(audit[0]["args"]["description_chars"], len(DESC))
+        self.assertNotIn(DESC, json.dumps(audit))  # posting text isn't logged
+
+    def test_payload_never_carries_force_or_a_score(self):
+        from jobstore import _submit_payload
+        p = _submit_payload("u", "t", "d", None, "mcp:x")
+        self.assertEqual(set(p), {"url", "title", "description", "discovered_by"})
+
+    def test_known_scored_posting_is_free(self):
+        self.build()
+        FakeClient.seen_answer = {"seen": True, "id": 1, "scored": True}
+        try:
+            result, err, audit = self.submit()
+        finally:
+            FakeClient.seen_answer = {"seen": False}
+        self.assertIsNone(err)
+        out = result.structured_content
+        self.assertEqual((out["cached"], out["spent"], out["submissions_left"]), (True, False, 2))
+        self.assertFalse(any(c[0] == "submit" for c in self.client.calls))
+        self.assertTrue(audit[0]["cached"])
+
+    def test_known_but_unscored_posting_is_scored(self):
+        self.build()
+        FakeClient.seen_answer = {"seen": True, "id": 1, "scored": False}
+        try:
+            result, err, _ = self.submit()
+        finally:
+            FakeClient.seen_answer = {"seen": False}
+        self.assertIsNone(err)
+        self.assertTrue(any(c[0] == "submit" for c in self.client.calls))
+
+    def test_ambiguous_or_foreign_key_is_refused(self):
+        self.build()
+        for answer in ({"seen": True, "id": None},
+                       {"seen": True, "id": 3, "ambiguous": True, "candidates": [3, 4]}):
+            FakeClient.seen_answer = answer
+            try:
+                _, err, audit = self.submit()
+            finally:
+                FakeClient.seen_answer = {"seen": False}
+            self.assertIn("different posting", str(err))
+            self.assertFalse(audit[0]["ok"])
+        self.assertFalse(any(c[0] == "submit" for c in self.client.calls))
+
+    def test_cap_counts_paid_calls(self):
+        self.build(per_day=2)
+        self.assertIsNone(self.submit()[1])
+        self.assertIsNone(self.submit()[1])
+        _, err, audit = self.submit()
+        self.assertIn("cap reached", str(err))
+        self.assertEqual(audit[0]["submissions_left"], 0)
+        self.assertEqual(sum(c[0] == "submit" for c in self.client.calls), 2)
+
+    def test_minus_one_is_uncapped(self):
+        self.build(per_day=-1)
+        for _ in range(15):
+            result, err, _ = self.submit()
+            self.assertIsNone(err)
+        self.assertIsNone(result.structured_content["submissions_left"])
+
+    def test_zero_removes_the_tool(self):
+        self.build(per_day=0)
+        names = {t.name for t in asyncio.run(self.srv.list_tools())}
+        self.assertNotIn("submit_posting", names)
+
+    def test_validation_before_any_spend(self):
+        self.build()
+        for over, words in (({"url": "ftp://x/y"}, "http(s)"),
+                            ({"url": "not a url"}, "http(s)"),
+                            ({"title": "  "}, "title"),
+                            ({"description": "too short"}, "too short"),
+                            ({"description": "x" * 30_001}, "over 30000")):
+            _, err, _ = self.submit(**over)
+            self.assertIn(words, str(err), over)
+        self.assertEqual(self.client.calls, [])
 
 
 if __name__ == "__main__":
