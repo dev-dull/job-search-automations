@@ -312,15 +312,16 @@ def list_jobs(*, statuses=None, order="rank_score DESC NULLS LAST",
         return [dict(r) for r in conn.execute(sql, params).fetchall()]
 
 
-def get_job_by_dedupe_key(key):
-    """The lowest-id row with this dedupe key, or None."""
+def get_jobs_by_dedupe_key(key):
+    """Every row with this dedupe key, lowest id first. Usually one; more when
+    startup kept several rows that each carry user data, or when two postings
+    share a truncated Ashby/Lever/Rippling key."""
     if not key:
-        return None
+        return []
     with cursor() as conn:
-        row = conn.execute(
-            "SELECT id, status, fit_score FROM jobs WHERE dedupe_key = ? "
-            "ORDER BY id LIMIT 1", (key,)).fetchone()
-        return dict(row) if row else None
+        return [dict(r) for r in conn.execute(
+            "SELECT id, url, status, fit_score FROM jobs WHERE dedupe_key = ? "
+            "ORDER BY id", (key,)).fetchall()]
 
 
 def update_status(job_id, status):

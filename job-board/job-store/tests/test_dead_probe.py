@@ -18,7 +18,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from adapters import ashby, workday  # noqa: E402
 
-WD_URL = ("https://redhat.wd5.myworkdayjobs.com/jobs/job/Remote-US-CO/"
+WD_URL = ("https://acme.wd5.myworkdayjobs.com/jobs/job/Remote-US-CO/"
           "Senior-Software-Engineer--GCP_R-053100")
 
 
@@ -49,14 +49,14 @@ class WorkdayPostingDeadTest(unittest.TestCase):
             self.assertIsNone(workday.posting_dead(WD_URL))
 
     def test_unparseable_url_is_undeterminable(self):
-        self.assertIsNone(workday.posting_dead("https://redhat.wd5.myworkdayjobs.com/jobs"))
+        self.assertIsNone(workday.posting_dead("https://acme.wd5.myworkdayjobs.com/jobs"))
 
 
 class AshbyPostingDeadTest(unittest.TestCase):
-    URL = "https://jobs.ashbyhq.com/render/d52dc923-1641-4386-b8ba-5c15e1d7028d"
+    URL = "https://jobs.ashbyhq.com/acme/a1b2c3d4-1111-4222-8333-444455556666"
 
     def _board(self, ids):
-        body = json.dumps({"jobs": [{"id": i, "jobUrl": f"https://jobs.ashbyhq.com/render/{i}"}
+        body = json.dumps({"jobs": [{"id": i, "jobUrl": f"https://jobs.ashbyhq.com/acme/{i}"}
                                     for i in ids]}).encode()
         m = mock.MagicMock()
         m.__enter__ = lambda s: s
@@ -71,7 +71,7 @@ class AshbyPostingDeadTest(unittest.TestCase):
 
     def test_listed_uuid_is_alive(self):
         with mock.patch.object(ashby.urllib.request, "urlopen",
-                               return_value=self._board(["d52dc923-1641-4386-b8ba-5c15e1d7028d"])):
+                               return_value=self._board(["a1b2c3d4-1111-4222-8333-444455556666"])):
             self.assertIs(ashby.posting_dead(self.URL), False)
 
     def test_board_fetch_failure_is_undeterminable(self):
@@ -80,7 +80,7 @@ class AshbyPostingDeadTest(unittest.TestCase):
             self.assertIsNone(ashby.posting_dead(self.URL))
 
     def test_non_posting_url_is_undeterminable(self):
-        self.assertIsNone(ashby.posting_dead("https://jobs.ashbyhq.com/render"))
+        self.assertIsNone(ashby.posting_dead("https://jobs.ashbyhq.com/acme"))
 
 
 if __name__ == "__main__":

@@ -19,7 +19,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import db  # noqa: E402
 
-RENDER_URL = "https://jobs.ashbyhq.com/render/d52dc923-1641-4386-b8ba-5c15e1d7028d"
+ACME_URL = "https://jobs.ashbyhq.com/acme/a1b2c3d4-1111-4222-8333-444455556666"
 
 
 def _seed(conn, url, dedupe_key, status, ats_platform, title="T"):
@@ -45,9 +45,9 @@ class MigrationTest(unittest.TestCase):
         # canonical URL, 'ashbyhq' label) + the resurrected duplicate under the
         # NEW key format.
         with db.cursor() as conn:
-            closed_id = _seed(conn, f"{RENDER_URL}?source=LinkedIn",
-                              RENDER_URL, "closed", "ashbyhq")
-            _seed(conn, RENDER_URL, "ashby:d52dc923", "ranked", "ashby")
+            closed_id = _seed(conn, f"{ACME_URL}?source=LinkedIn",
+                              ACME_URL, "closed", "ashbyhq")
+            _seed(conn, ACME_URL, "ashby:a1b2c3d4", "ranked", "ashby")
 
         db.init_db()   # the migration under test (idempotent re-run)
 
@@ -60,16 +60,16 @@ class MigrationTest(unittest.TestCase):
         self.assertEqual(survivor["id"], closed_id, "workflow-state row wins")
         self.assertEqual(survivor["status"], "closed")
         self.assertEqual(survivor["ats_platform"], "ashby")       # #67
-        self.assertEqual(survivor["dedupe_key"], "ashby:d52dc923")  # #66
+        self.assertEqual(survivor["dedupe_key"], "ashby:a1b2c3d4")  # #66
 
     def test_rekeyed_row_now_blocks_resurrection(self):
         with db.cursor() as conn:
-            _seed(conn, f"{RENDER_URL}?source=LinkedIn", RENDER_URL,
+            _seed(conn, f"{ACME_URL}?source=LinkedIn", ACME_URL,
                   "closed", "ashbyhq")
         db.init_db()
         # Re-encounter via the poller/plugin: upsert must hit the survivor,
         # and the #51 guard keeps it closed.
-        jid = db.upsert_job(url=RENDER_URL, company=None, title="T",
+        jid = db.upsert_job(url=ACME_URL, company=None, title="T",
                             description="d" * 200, ats_platform="ashby",
                             posted_at=None, discovered_by="poller",
                             fit_score=82, analysis_json=None)
@@ -81,9 +81,9 @@ class MigrationTest(unittest.TestCase):
 
     def test_both_rows_with_workflow_state_are_left_alone(self):
         with db.cursor() as conn:
-            _seed(conn, f"{RENDER_URL}?source=LinkedIn", RENDER_URL,
+            _seed(conn, f"{ACME_URL}?source=LinkedIn", ACME_URL,
                   "applied", "ashby")
-            _seed(conn, RENDER_URL, "ashby:d52dc923", "closed", "ashby")
+            _seed(conn, ACME_URL, "ashby:a1b2c3d4", "closed", "ashby")
         db.init_db()
         with db.cursor() as conn:
             n = conn.execute("SELECT COUNT(*) AS n FROM jobs").fetchone()["n"]
@@ -91,9 +91,9 @@ class MigrationTest(unittest.TestCase):
 
     def test_no_state_keeps_oldest(self):
         with db.cursor() as conn:
-            older = _seed(conn, f"{RENDER_URL}?source=LinkedIn", RENDER_URL,
+            older = _seed(conn, f"{ACME_URL}?source=LinkedIn", ACME_URL,
                           "ranked", "ashby")
-            _seed(conn, RENDER_URL, "ashby:d52dc923", "discovered", "ashby")
+            _seed(conn, ACME_URL, "ashby:a1b2c3d4", "discovered", "ashby")
         db.init_db()
         with db.cursor() as conn:
             rows = conn.execute("SELECT id FROM jobs").fetchall()
@@ -103,8 +103,8 @@ class MigrationTest(unittest.TestCase):
         # An API client set a callback date on the newer, still-open row:
         # that row carries user data, so it wins over the older bare one.
         with db.cursor() as conn:
-            _seed(conn, f"{RENDER_URL}?source=LinkedIn", RENDER_URL, "ranked", "ashby")
-            newer = _seed(conn, RENDER_URL, "ashby:d52dc923", "discovered", "ashby")
+            _seed(conn, f"{ACME_URL}?source=LinkedIn", ACME_URL, "ranked", "ashby")
+            newer = _seed(conn, ACME_URL, "ashby:a1b2c3d4", "discovered", "ashby")
             conn.execute("INSERT INTO outcomes (job_id, callback_at) VALUES (?, '2026-12-20')",
                          (newer,))
         db.init_db()
@@ -117,8 +117,8 @@ class MigrationTest(unittest.TestCase):
 
     def test_closed_row_and_outcome_row_are_both_kept(self):
         with db.cursor() as conn:
-            _seed(conn, f"{RENDER_URL}?source=LinkedIn", RENDER_URL, "closed", "ashby")
-            other = _seed(conn, RENDER_URL, "ashby:d52dc923", "discovered", "ashby")
+            _seed(conn, f"{ACME_URL}?source=LinkedIn", ACME_URL, "closed", "ashby")
+            other = _seed(conn, ACME_URL, "ashby:a1b2c3d4", "discovered", "ashby")
             conn.execute("INSERT INTO outcomes (job_id, notes) VALUES (?, 'recruiter call')",
                          (other,))
         db.init_db()
