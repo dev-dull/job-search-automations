@@ -98,7 +98,7 @@ One job, decorated like a `GET /jobs` row, including its outcome fields.
 
 ### `GET /jobs/seen?url=<encoded>`
 
-Whether the board already holds this posting, matched by dedupe key (computed server-side, so URL variants and tracking params still match). Returns `{url, dedupe_key, seen, id, status, scored}`. Never scores.
+Whether the board already holds this posting, matched by dedupe key (computed server-side, so URL variants and tracking params still match). Returns `{url, dedupe_key, seen, id, status, scored, ambiguous, candidates}`. When several rows share the key, `id` is the exact posting (same stored URL, else the same posting UUID); if that still leaves more than one, `ambiguous` is true and `candidates` lists them. `seen` with `id: null` means the key is known but every row with it is a different posting. Never scores.
 
 ### `POST /jobs/<id>/{apply,dismiss,outcome}`
 

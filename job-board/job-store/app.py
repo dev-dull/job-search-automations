@@ -660,14 +660,22 @@ def job_seen():
         return _bad_request("url is required")
     canonical = canonicalize_url(raw)
     key = compute_dedupe_key(canonical)
-    row = db.get_job_by_dedupe_key(key)
+    rows = db.get_jobs_by_dedupe_key(key)
+    # Several rows can share a key. Prefer the exact posting (same stored URL,
+    # else the same posting UUID); if that still leaves more than one, say so
+    # rather than present one id as the match.
+    exact = [r for r in rows if r["url"] == canonical]
+    same = exact or [r for r in rows if _same_posting_uuid(canonical, r["url"], key)]
+    row = same[0] if same else None
     return jsonify({
         "url": canonical,
         "dedupe_key": key,
-        "seen": row is not None,
+        "seen": bool(rows),
         "id": row["id"] if row else None,
         "status": row["status"] if row else None,
         "scored": bool(row and row.get("fit_score") is not None),
+        "ambiguous": len(same) > 1,
+        "candidates": [r["id"] for r in same] if len(same) > 1 else [],
     })
 
 

@@ -152,6 +152,28 @@ class JobsApiTest(unittest.TestCase):
         self.assertIsNone(body["id"])
         self.assertEqual(self.client.get("/jobs/seen").status_code, 400)
 
+    def test_seen_prefers_the_exact_posting_among_shared_keys(self):
+        u1 = "https://jobs.lever.co/acme/1234abcd-1111-2222-3333-444455556666"
+        u2 = "https://jobs.lever.co/acme/1234abcd-9999-8888-7777-666655554444"
+        mk = lambda u: db.upsert_job(url=u, company="Acme", title="Role", description="d" * 200,
+                                     ats_platform="lever", posted_at=None, discovered_by="test",
+                                     fit_score=70, analysis_json="{}")
+        first = mk(u1)
+        # a second retained row under the same truncated key
+        with db.cursor() as conn:
+            cur = conn.execute(
+                "INSERT INTO jobs (url, title, description, ats_platform, status, fit_score, dedupe_key) "
+                "VALUES (?, 'Role', 'd', 'lever', 'applied', 70, ?)", (u2, db.get_job(first)["dedupe_key"]))
+            second = cur.lastrowid
+        for url, want in ((u1, first), (u2, second)):
+            body = self.client.get("/jobs/seen", query_string={"url": url}).get_json()
+            self.assertEqual(body["id"], want, url)
+            self.assertFalse(body["ambiguous"])
+        other = "https://jobs.lever.co/acme/1234abcd-0000-0000-0000-000000000000"
+        body = self.client.get("/jobs/seen", query_string={"url": other}).get_json()
+        self.assertTrue(body["seen"])
+        self.assertIsNone(body["id"])
+
     # -- write routes: JSON for API callers, redirect for the browser -------
 
     def test_dismiss_json_and_browser(self):
@@ -316,8 +338,9 @@ class JobsApiTest(unittest.TestCase):
         jid = db.upsert_job(url=u1, company="Acme", title="Role", description="d" * 200,
                             ats_platform="lever", posted_at=None, discovered_by="test",
                             fit_score=70, analysis_json="{}")
-        # the truncated keys collide...
-        self.assertEqual(self.client.get("/jobs/seen", query_string={"url": u2}).get_json()["id"], jid)
+        # the truncated keys collide: the key is known, but no row is u2's posting...
+        seen = self.client.get("/jobs/seen", query_string={"url": u2}).get_json()
+        self.assertEqual((seen["seen"], seen["id"]), (True, None))
         # ...but a write aimed at the other posting is refused
         resp = self.client.post(f"/jobs/{jid}/dismiss", headers=JSON, data={"expected_url": u2})
         self.assertEqual(resp.status_code, 409)
