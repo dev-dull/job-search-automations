@@ -236,6 +236,20 @@ _ATS_HOSTS = {
 }
 
 
+# Dedupe-key prefix -> the ats_platform label the poller and ranking use.
+_KEY_PLATFORM = {"gh": "greenhouse", "ashby": "ashby", "lever": "lever",
+                 "rippling": "rippling", "wd": "workday", "icims": "icims",
+                 "taleo": "taleo", "linkedin": "linkedin"}
+
+
+def platform_for_key(key):
+    """The ATS a platform dedupe key belongs to, e.g. 'gh:7' -> 'greenhouse';
+    None for a plain-URL key."""
+    if not is_platform_key(key):
+        return None
+    return _KEY_PLATFORM.get(key.split(":", 1)[0])
+
+
 def is_platform_key(key):
     """True if `key` is an ATS's dedupe key (gh:, ashby:, wd:, ...), not a
     plain canonical URL."""

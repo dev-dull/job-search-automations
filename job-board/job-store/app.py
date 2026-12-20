@@ -27,7 +27,7 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 import db
 import ranking
 from urls import (TRUNCATED_UUID_KEYS, canonicalize_url, compute_dedupe_key, is_platform_key,
-                  on_ats_host,
+                  on_ats_host, platform_for_key,
                   posting_uuid, same_posting as _same_posting_uuid)
 
 
@@ -511,6 +511,10 @@ def score_job():
 
     fit_score = payload.get("fit_score")
     analysis = payload.get("analysis")
+    # The platform drives per-ATS ranking stats. Producers that don't send it
+    # (the MCP server, the plugin) get the one their URL's key implies, so a
+    # posting they add first ranks like the poller's would have.
+    ats_platform = payload.get("ats_platform") or platform_for_key(compute_dedupe_key(url))
     posted_at = payload.get("posted_at")
     description = payload.get("description")
     company = payload.get("company")
@@ -591,7 +595,7 @@ def score_job():
                 description=description,
                 url=url,
                 title=payload.get("title"),
-                ats_platform=payload.get("ats_platform"),
+                ats_platform=ats_platform,
             )
             analysis = result["fit"]
             fit_score = analysis.get("candidate_score")
@@ -617,7 +621,7 @@ def score_job():
             company=company,
             title=payload.get("title"),
             description=description,
-            ats_platform=payload.get("ats_platform"),
+            ats_platform=ats_platform,
             posted_at=posted_at,
             discovered_by=payload.get("discovered_by", "plugin"),
             fit_score=fit_score,
@@ -632,7 +636,7 @@ def score_job():
 
     rank = ranking.compute_rank_score(
         fit_score, posted_at,
-        db.get_platform_stats(payload.get("ats_platform")),
+        db.get_platform_stats(ats_platform),
         discovered_at=datetime.utcnow().isoformat(),
         desirability_score=desirability_score,
         gated=bool(gated),
@@ -644,13 +648,14 @@ def score_job():
     # the row's actual status, which may therefore differ from new_status.
     # Pinned to this posting's key: if cleanup removed the row since the
     # upsert and a different posting took its id, don't rank that one.
-    if not db.update_rank_score(job_id, rank, status=new_status,
-                                dedupe_key=compute_dedupe_key(url)):
+    # The status in the answer is the one this write left on that row
+    # (RETURNING), not a later read that could see a different posting.
+    actual_status = db.update_rank_score(job_id, rank, status=new_status,
+                                         dedupe_key=compute_dedupe_key(url))
+    if actual_status is None:
         return jsonify({"error": "the posting's row was removed while it was being "
                                  "stored; submit it again",
                         "scored": usage_meta is not None}), 409
-    _row = db.get_job(job_id)
-    actual_status = _row["status"] if _row else new_status
 
     response_body = {
         "id": job_id,
@@ -1078,7 +1083,9 @@ def rerank_all():
             gated=bool(job.get("gated")),
             company=job.get("company"),
         )
-        db.update_rank_score(job["id"], rank)
+        # Pinned to the snapshot's key: if cleanup removed the row and a new
+        # posting took its id meanwhile, leave the newcomer's rank alone.
+        db.update_rank_score(job["id"], rank, dedupe_key=job["dedupe_key"])
     return redirect(url_for("index"))
 
 

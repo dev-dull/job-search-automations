@@ -314,8 +314,23 @@ class JobsApiTest(unittest.TestCase):
 
     def test_rank_write_is_pinned_to_the_posting(self):
         jid = _job(1)
-        self.assertFalse(db.update_rank_score(jid, 50.0, status="ranked", dedupe_key="gh:999"))
-        self.assertTrue(db.update_rank_score(jid, 50.0, status="ranked", dedupe_key="gh:1"))
+        self.assertIsNone(db.update_rank_score(jid, 50.0, status="ranked", dedupe_key="gh:999"))
+        self.assertEqual(db.update_rank_score(jid, 50.0, status="ranked", dedupe_key="gh:1"),
+                         "ranked")
+
+    def test_platform_comes_from_the_key_when_not_sent(self):
+        self._fake_scorer()
+        resp = self.client.post("/jobs/score", json={
+            "url": "https://jobs.lever.co/acme/1234abcd-1111-2222-3333-444455556666",
+            "title": "T", "description": "x" * 300, "strict": True})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(db.get_job(resp.get_json()["id"])["ats_platform"], "lever")
+
+    def test_rerank_is_pinned_to_the_snapshot(self):
+        jid = _job(1)
+        rows = db.all_jobs_for_rerank()
+        self.assertEqual(rows[0]["dedupe_key"], "gh:1")
+        self.assertEqual(self.client.post("/admin/rerank").status_code, 302)
 
     def test_upsert_looks_up_the_row_inside_its_write_transaction(self):
         # The row found must be the row written: the lookup runs after

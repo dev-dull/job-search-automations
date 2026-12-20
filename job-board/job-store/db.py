@@ -381,8 +381,8 @@ def update_rank_score(job_id, rank_score, status=None, dedupe_key=None):
 
     With `dedupe_key`, the write applies only if the row still has that key:
     a rank computed for a posting must not land on a different posting that
-    took over its id after cleanup removed it. Returns True if a row was
-    updated."""
+    took over its id after cleanup removed it. Returns the row's status after
+    the write (truthy), or None if no row was updated."""
     pin, pin_args = ("", []) if dedupe_key is None else (" AND dedupe_key = ?", [dedupe_key])
     with cursor() as conn:
         if status is not None:
@@ -392,15 +392,17 @@ def update_rank_score(job_id, rank_score, status=None, dedupe_key=None):
                     status = CASE WHEN status IN ('discovered', 'ranked')
                                   THEN ? ELSE status END
                 WHERE id = ?{pin}
+                RETURNING status
                 """,
                 (rank_score, status, job_id, *pin_args),
             )
         else:
             cur = conn.execute(
-                f"UPDATE jobs SET rank_score = ? WHERE id = ?{pin}",
+                f"UPDATE jobs SET rank_score = ? WHERE id = ?{pin} RETURNING status",
                 (rank_score, job_id, *pin_args),
             )
-        return cur.rowcount == 1
+        row = cur.fetchone()
+        return row["status"] if row else None
 
 
 def mark_applied(job_id, branch):
@@ -632,7 +634,7 @@ def all_jobs_for_rerank():
     with cursor() as conn:
         return [dict(r) for r in conn.execute(
             "SELECT id, company, fit_score, desirability_score, gated, posted_at, "
-            "discovered_at, ats_platform FROM jobs WHERE fit_score IS NOT NULL"
+            "discovered_at, ats_platform, dedupe_key FROM jobs WHERE fit_score IS NOT NULL"
         ).fetchall()]
 
 

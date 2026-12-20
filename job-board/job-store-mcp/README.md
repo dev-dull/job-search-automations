@@ -42,7 +42,8 @@ Deliberately absent: re-scoring (`force`), adding or editing companies, the
 ### Adding postings: `submit_posting` (#98)
 
 Takes `url`, `title`, `description` (the posting's full text) and optionally
-`company`, and adds the posting to the board through the job-store's
+`company` and `posted_at` (the listing's date, which feeds the rank's age
+factor), and adds the posting to the board through the job-store's
 `POST /jobs/score`. That makes **one paid scoring call**, so:
 
 - **It dedupes first.** If the board already holds a scored posting for that

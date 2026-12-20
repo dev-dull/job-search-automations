@@ -279,6 +279,7 @@ def build_server(client: JobStoreClient, write_limit: SlidingWindow,
             description: Annotated[str, Field(description=f"the posting's full text, {MIN_DESCRIPTION_CHARS}-{MAX_DESCRIPTION_CHARS} characters")],
             ctx: Context,
             company: str | None = None,
+            posted_at: Annotated[str | None, Field(description="the posting date shown on the listing, ISO 8601 (YYYY-MM-DD), if there is one; it feeds the age part of the rank")] = None,
         ) -> dict[str, Any]:
             """Add a job posting to the board and score it. Scoring costs real
             money (one paid model call), so this is capped per day. A posting
@@ -306,6 +307,13 @@ def build_server(client: JobStoreClient, write_limit: SlidingWindow,
                 refuse(f"url must be an http(s) URL with a host, at most {MAX_URL_CHARS} characters")
             if not title or len(title) > MAX_TITLE_CHARS:
                 refuse(f"title must be 1-{MAX_TITLE_CHARS} characters")
+            posted_at = (posted_at or "").strip() or None
+            if posted_at:
+                from datetime import date
+                try:
+                    date.fromisoformat(posted_at[:10])
+                except ValueError:
+                    refuse("posted_at must be an ISO date (YYYY-MM-DD)")
             if company and len(company) > MAX_COMPANY_CHARS:
                 refuse(f"company must be at most {MAX_COMPANY_CHARS} characters")
             if len(description) < MIN_DESCRIPTION_CHARS:
@@ -379,7 +387,7 @@ def build_server(client: JobStoreClient, write_limit: SlidingWindow,
                 try:
                     result = await anyio.to_thread.run_sync(lambda: client.submit(
                         url=url, title=title, description=description,
-                        company=company, discovered_by=client_tag))
+                        company=company, posted_at=posted_at, discovered_by=client_tag))
                 except JobStoreError as err:
                     if err.status is None:
                         # No answer: it may still be scoring, or may have

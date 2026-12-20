@@ -225,6 +225,13 @@ class SubmitPostingTest(unittest.TestCase):
         self.assertEqual(audit[0]["args"]["description_chars"], len(DESC))
         self.assertNotIn(DESC, json.dumps(audit))  # posting text isn't logged
 
+    def test_posted_at_is_validated_and_passed_on(self):
+        self.build()
+        _, err, _ = self.submit(posted_at="last tuesday")
+        self.assertIn("ISO date", str(err))
+        self.assertIsNone(self.submit(posted_at="2026-12-18")[1])
+        self.assertEqual(self.client.calls[-1][1]["posted_at"], "2026-12-18")
+
     def test_payload_never_carries_force_or_a_score(self):
         from jobstore import _submit_payload
         p = _submit_payload("u", "t", "d", None, "mcp:x")

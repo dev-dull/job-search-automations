@@ -163,12 +163,13 @@ class JobStoreClient:
                              form={**fields, "expected_url": expected_url})
 
     def submit(self, *, url: str, title: str, description: str,
-               company: str | None, discovered_by: str):
+               company: str | None, discovered_by: str, posted_at: str | None = None):
         """POST /jobs/score: store the posting and score it (one paid call,
         unless the job-store already holds a score for this exact URL)."""
         return self._request(
             "POST", "/jobs/score", timeout=SUBMIT_TIMEOUT_SEC,
-            json_body=_submit_payload(url, title, description, company, discovered_by),
+            json_body=_submit_payload(url, title, description, company, discovered_by,
+                                      posted_at),
             check_hint="check with is_seen before submitting it again")
 
     def mark_applied(self, job_id: int, expected_url: str, branch: str | None = None):
@@ -181,7 +182,7 @@ class JobStoreClient:
 
 # -- submissions (paid) ------------------------------------------------------
 
-def _submit_payload(url, title, description, company, discovered_by):
+def _submit_payload(url, title, description, company, discovered_by, posted_at=None):
     """The only fields a submission sends. Never `force` (re-scoring a known
     posting is the main way to waste money) and never `fit_score`/`analysis`
     (the job-store would store a caller-supplied score as if it were real)."""
@@ -192,6 +193,8 @@ def _submit_payload(url, title, description, company, discovered_by):
                "discovered_by": discovered_by, "strict": True}
     if company:
         payload["company"] = company
+    if posted_at:
+        payload["posted_at"] = posted_at
     return payload
 
 
