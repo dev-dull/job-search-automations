@@ -185,8 +185,11 @@ def _submit_payload(url, title, description, company, discovered_by):
     """The only fields a submission sends. Never `force` (re-scoring a known
     posting is the main way to waste money) and never `fit_score`/`analysis`
     (the job-store would store a caller-supplied score as if it were real)."""
+    # strict: the job-store must take the posting from the ATS's own URL, not
+    # a page that merely carries its id, so a submission can't occupy a real
+    # listing's key with other content.
     payload = {"url": url, "title": title, "description": description,
-               "discovered_by": discovered_by}
+               "discovered_by": discovered_by, "strict": True}
     if company:
         payload["company"] = company
     return payload

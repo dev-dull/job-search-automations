@@ -314,6 +314,12 @@ def build_server(client: JobStoreClient, write_limit: SlidingWindow,
                     seen = await call(client.seen, url)
                 except ToolError as err:
                     refuse(f"couldn't check the board first, so nothing was submitted: {err}")
+                if "row_url" not in seen:
+                    # A job-store from before #98 has none of the safeguards
+                    # this relies on (identity check, scoring claim, strict
+                    # host), so don't spend against it.
+                    refuse("the job-store is too old for submissions from this server; "
+                           "upgrade the job-store image first")
                 key = seen.get("dedupe_key") or url
                 now = time.monotonic()
                 for k in [k for k, until in in_doubt.items() if until <= now]:

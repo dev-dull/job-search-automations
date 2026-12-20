@@ -72,10 +72,17 @@ def main(argv=None) -> int:
         gated = ranking.is_gated(analysis)
         # url-keyed upsert; None fields are COALESCE'd (kept) so we only touch
         # the scored fields.
-        db.upsert_job(url=r["url"], company=None, title=None, description=None,
-                      ats_platform=None, posted_at=None, discovered_by=None,
-                      fit_score=fit, analysis_json=json.dumps(analysis),
-                      desirability_score=des, gated=1 if gated else 0)
+        try:
+            db.upsert_job(url=r["url"], company=None, title=None, description=None,
+                          ats_platform=None, posted_at=None, discovered_by=None,
+                          fit_score=fit, analysis_json=json.dumps(analysis),
+                          desirability_score=des, gated=1 if gated else 0)
+        except db.KeyConflict as err:
+            # The row went away and a different posting took its key while
+            # this one was being scored: don't write over it, carry on.
+            failed += 1
+            print(f"  ! id={r['id']} not written: {err}", file=sys.stderr)
+            continue
         rank = ranking.compute_rank_score(
             fit, r["posted_at"], db.get_platform_stats(r["ats_platform"]),
             discovered_at=r["discovered_at"], desirability_score=des,

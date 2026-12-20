@@ -206,10 +206,45 @@ def posting_uuid(url):
 def same_posting(a, b, key):
     """Whether URLs `a` and `b`, which share dedupe key `key`, name the same
     posting. Only truncated-UUID keys can be shared by different postings:
-    for them, the posting UUIDs must match when both URLs name one. Other
-    keys (gh:<id>, wd:..., ...) identify the posting in full. An exact URL
-    match is always the same posting."""
+    for them, both URLs must carry the full posting UUID and it must match.
+    A partial identifier (e.g. an 8-character ashby_jid) is never assumed to
+    be the same posting; callers refuse rather than guess. Other keys
+    (gh:<id>, wd:..., ...) identify the posting in full. An exact URL match
+    is always the same posting."""
     if a == b or not (key or "").startswith(TRUNCATED_UUID_KEYS):
         return True
     ua, ub = posting_uuid(a), posting_uuid(b)
-    return ua is None or ub is None or ua == ub
+    return ua is not None and ua == ub
+
+
+# The ATS's own hosts, per dedupe-key platform. A URL on another host can
+# still produce a platform key (Greenhouse's gh_jid and Ashby's ashby_jid are
+# read from any host's query string), which is right for recognising a
+# posting someone browsed, but lets a submitter claim a real posting's key
+# with content from anywhere. Callers that want the listing itself to be the
+# source (strict submissions) check this.
+_ATS_HOSTS = {
+    "gh": ("boards.greenhouse.io", "job-boards.greenhouse.io",
+           "boards-api.greenhouse.io"),
+    "ashby": ("jobs.ashbyhq.com",),
+    "lever": ("jobs.lever.co",),
+    "rippling": ("ats.rippling.com",),
+    "wd": (".myworkdayjobs.com",),
+    "icims": (".icims.com",),
+    "taleo": (".taleo.net",),
+    "linkedin": ("www.linkedin.com", "linkedin.com"),
+}
+
+
+def on_ats_host(url, key):
+    """True if `url` is on the ATS host its platform `key` belongs to, or the
+    key isn't a platform key at all (a plain URL identifies only itself)."""
+    platform = (key or "").split(":", 1)[0] if ":" in (key or "") else None
+    hosts = _ATS_HOSTS.get(platform)
+    if not hosts:
+        return True
+    try:
+        host = (urllib.parse.urlparse(url).hostname or "").lower()
+    except ValueError:
+        return False
+    return any(host == h or (h.startswith(".") and host.endswith(h)) for h in hosts)

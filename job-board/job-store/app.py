@@ -26,7 +26,7 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 
 import db
 import ranking
-from urls import canonicalize_url, compute_dedupe_key, same_posting as _same_posting_uuid
+from urls import canonicalize_url, compute_dedupe_key, on_ats_host, same_posting as _same_posting_uuid
 
 
 app = Flask(__name__)
@@ -422,6 +422,13 @@ def _release_scoring_claim(_exc):
             _scoring_in_flight.discard(claim)
 
 
+def _key_conflict_response():
+    return jsonify({"error": "this URL's dedupe key belongs to a different "
+                             "posting already on the board (or this URL only "
+                             "partly identifies it); not scoring it",
+                    "scored": False}), 409
+
+
 def _cached_score(url):
     """The stored score for this posting as a POST /jobs/score answer, or
     None if it isn't scored yet. Costs nothing."""
@@ -518,37 +525,47 @@ def score_job():
         if cached:
             return cached
 
+    # Strict submissions (the MCP server sends strict=true) must come from
+    # the listing itself: a URL on another host can carry a real posting's
+    # platform key (gh_jid / ashby_jid work on any host), and storing it
+    # would make the poller treat the real listing as already seen.
+    if payload.get("strict") and not on_ats_host(url, compute_dedupe_key(url)):
+        return jsonify({"error": "submit the posting's own ATS URL (e.g. "
+                                 "boards.greenhouse.io/..., jobs.lever.co/...), not "
+                                 "a page that embeds it", "scored": False}), 422
+
     # Never pay to score a posting that can't be stored: if this URL's dedupe
     # key belongs only to a different posting (truncated Ashby/Lever/Rippling
-    # keys can collide), the upsert would refuse after the paid call.
+    # keys can collide, and a partial identifier never counts as a match),
+    # the upsert would refuse after the paid call.
     if db.key_conflict(url):
-        return jsonify({"error": "this URL's dedupe key belongs to a different "
-                                 "posting already on the board; not scoring it",
-                        "scored": False}), 409
+        return _key_conflict_response()
 
-    # Server-side scoring path: caller (e.g. the poller) didn't compute a
-    # score, but did send a JD. Run it through Anthropic here. The plugin
-    # currently still scores client-side and sends fit_score+analysis, so it
-    # bypasses this branch — letting the migration to server-side scoring
-    # happen incrementally per SERVER_SIDE_SCORING.md.
+    # One score write per posting at a time, across every producer (poller,
+    # plugin, overnight agent, MCP), whether the score is computed here or
+    # sent precomputed: a second POST for a posting that's mid-write gets a
+    # 409 instead of paying again or overwriting. Released in
+    # _release_scoring_claim when the request ends, however it ends.
     usage_meta = None
-    if fit_score is None and description and len(description) >= 100:
-        # One scoring call per posting at a time, across every producer
-        # (poller, plugin, overnight agent, MCP): a second POST for a posting
-        # that's mid-scoring gets a 409 instead of paying again. Released in
-        # _release_scoring_claim when the request ends, however it ends.
+    will_score = fit_score is None and description and len(description) >= 100
+    if will_score or fit_score is not None:
         claim = _scoring_identity(url)
         if not _claim_scoring(claim):
             return jsonify({"error": "this posting is being scored right now; "
                                      "check GET /jobs/score in a minute",
                             "in_flight": True, "scored": False}), 409
         g.scoring_claim = claim
-        # Someone may have finished scoring it between the cache check above
-        # and the claim: don't pay again.
-        if not force:
+        # Re-check now that we hold the claim: someone may have finished
+        # scoring it (don't pay again) or claimed its key with a different
+        # posting (don't pay for a row we can't store).
+        if will_score and not force:
             cached = _cached_score(url)
             if cached:
                 return cached
+        if db.key_conflict(url):
+            return _key_conflict_response()
+
+    if will_score:
         try:
             from anthropic_client import score_job as _score_job
             result = _score_job(

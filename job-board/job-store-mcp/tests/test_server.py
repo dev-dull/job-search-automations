@@ -48,7 +48,7 @@ class FakeClient:
     def get_score(self, url):
         return None
 
-    seen_answer = {"seen": False}
+    seen_answer = {"seen": False, "row_url": None}
 
     def seen(self, url):
         return dict(self.seen_answer)
@@ -227,15 +227,16 @@ class SubmitPostingTest(unittest.TestCase):
     def test_payload_never_carries_force_or_a_score(self):
         from jobstore import _submit_payload
         p = _submit_payload("u", "t", "d", None, "mcp:x")
-        self.assertEqual(set(p), {"url", "title", "description", "discovered_by"})
+        self.assertEqual(set(p), {"url", "title", "description", "discovered_by", "strict"})
+        self.assertIs(p["strict"], True)
 
     def test_known_scored_posting_is_free(self):
         self.build()
-        FakeClient.seen_answer = {"seen": True, "id": 1, "scored": True}
+        FakeClient.seen_answer = {"seen": True, "id": 1, "scored": True, "row_url": None}
         try:
             result, err, audit = self.submit()
         finally:
-            FakeClient.seen_answer = {"seen": False}
+            FakeClient.seen_answer = {"seen": False, "row_url": None}
         self.assertIsNone(err)
         out = result.structured_content
         self.assertEqual((out["cached"], out["spent"], out["submissions_left"]), (True, False, 2))
@@ -244,23 +245,24 @@ class SubmitPostingTest(unittest.TestCase):
 
     def test_known_but_unscored_posting_is_scored(self):
         self.build()
-        FakeClient.seen_answer = {"seen": True, "id": 1, "scored": False}
+        FakeClient.seen_answer = {"seen": True, "id": 1, "scored": False, "row_url": None}
         try:
             result, err, _ = self.submit()
         finally:
-            FakeClient.seen_answer = {"seen": False}
+            FakeClient.seen_answer = {"seen": False, "row_url": None}
         self.assertIsNone(err)
         self.assertTrue(any(c[0] == "submit" for c in self.client.calls))
 
     def test_ambiguous_or_foreign_key_is_refused(self):
         self.build()
-        for answer in ({"seen": True, "id": None},
-                       {"seen": True, "id": 3, "ambiguous": True, "candidates": [3, 4]}):
+        for answer in ({"seen": True, "id": None, "row_url": None},
+                       {"seen": True, "id": 3, "ambiguous": True, "candidates": [3, 4],
+                        "row_url": "u"}):
             FakeClient.seen_answer = answer
             try:
                 _, err, audit = self.submit()
             finally:
-                FakeClient.seen_answer = {"seen": False}
+                FakeClient.seen_answer = {"seen": False, "row_url": None}
             self.assertIn("different posting", str(err))
             self.assertFalse(audit[0]["ok"])
         self.assertFalse(any(c[0] == "submit" for c in self.client.calls))
@@ -289,7 +291,7 @@ class SubmitPostingTest(unittest.TestCase):
             # FakeClient.get_job's row has no url, i.e. not the checked row
             _, err, audit = self.submit()
         finally:
-            FakeClient.seen_answer = {"seen": False}
+            FakeClient.seen_answer = {"seen": False, "row_url": None}
         self.assertIn("changed while", str(err))
         self.assertFalse(audit[0]["ok"])
 
@@ -378,6 +380,16 @@ class SubmitPostingTest(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             asyncio.run(many())
         self.assertEqual(state["max"], 1)
+
+    def test_old_job_store_gets_no_submissions(self):
+        self.build()
+        FakeClient.seen_answer = {"seen": False}          # no row_url: pre-#98 job-store
+        try:
+            _, err, _ = self.submit()
+        finally:
+            FakeClient.seen_answer = {"seen": False, "row_url": None}
+        self.assertIn("too old", str(err))
+        self.assertFalse(any(c[0] == "submit" for c in self.client.calls))
 
     def test_zero_removes_the_tool(self):
         self.build(per_day=0)

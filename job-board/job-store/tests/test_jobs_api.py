@@ -273,6 +273,49 @@ class JobsApiTest(unittest.TestCase):
         self.assertEqual(resp.status_code, 409)
         self.assertIs(resp.get_json()["scored"], False)
 
+    def test_partial_identifier_never_matches_a_stored_posting(self):
+        full = "https://jobs.ashbyhq.com/acme/12345678-90ab-cdef-1234-567890abcdef"
+        db.upsert_job(url=full, company="Acme", title="Role", description="d" * 200,
+                      ats_platform="ashby", posted_at=None, discovered_by="test",
+                      fit_score=70, analysis_json="{}")
+        partial = "https://jobs.ashbyhq.com/acme?ashby_jid=12345678"
+        resp = self.client.post("/jobs/score", json={
+            "url": partial, "title": "T", "description": "x" * 300})
+        self.assertEqual(resp.status_code, 409)
+        self.assertIs(resp.get_json()["scored"], False)
+
+    def test_strict_submissions_need_the_ats_host(self):
+        self._fake_scorer()
+        wrapper = "https://evil.example/careers?gh_jid=123"
+        resp = self.client.post("/jobs/score", json={
+            "url": wrapper, "title": "T", "description": "x" * 300, "strict": True})
+        self.assertEqual(resp.status_code, 422)
+        self.assertFalse(self.client.get("/jobs/seen", query_string={"url": wrapper}).get_json()["seen"])
+        ok = self.client.post("/jobs/score", json={
+            "url": "https://boards.greenhouse.io/acme/jobs/123", "title": "T",
+            "description": "x" * 300, "strict": True})
+        self.assertEqual(ok.status_code, 200)
+        # without strict (the plugin, the poller) wrappers still work as before
+        plain = self.client.post("/jobs/score", json={
+            "url": "https://acme.example/careers?gh_jid=124", "title": "T",
+            "description": "x" * 300})
+        self.assertEqual(plain.status_code, 200)
+
+    def test_precomputed_scores_take_the_claim_too(self):
+        import app as app_module
+        url = "https://boards.greenhouse.io/acme/jobs/62"
+        claim = app_module._scoring_identity(url)
+        self.assertTrue(app_module._claim_scoring(claim))   # someone is scoring it
+        try:
+            resp = self.client.post("/jobs/score", json={
+                "url": url, "title": "T", "fit_score": 55,
+                "analysis": {"candidate_score": 55}})
+        finally:
+            with app_module._scoring_in_flight_lock:
+                app_module._scoring_in_flight.discard(claim)
+        self.assertEqual(resp.status_code, 409)
+        self.assertTrue(resp.get_json()["in_flight"])
+
     def test_scoring_claim_is_released_after_a_failure(self):
         self._fake_scorer(fail=True)
         body = {"url": "https://boards.greenhouse.io/acme/jobs/61", "title": "T",

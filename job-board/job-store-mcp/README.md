@@ -54,6 +54,15 @@ Takes `url`, `title`, `description` (the posting's full text) and optionally
   the same rule itself: it picks a posting's row by exact URL, then by posting
   identity, and refuses (409, before scoring) a URL whose key belongs only to a
   different posting, so no producer can merge two postings into one row.
+- **It submits only the listing itself.** It asks the job-store for strict
+  handling: a URL whose dedupe key is an ATS's (Greenhouse, Lever, Ashby,
+  Workday, ...) must be on that ATS's own host. A careers page that merely
+  carries a posting's id is refused (422), so a submission can't occupy a real
+  listing's key with other text and make the poller skip the real one.
+  Partial identifiers (e.g. an 8-character `ashby_jid`) are never treated as a
+  match for a stored posting.
+- **It needs a job-store from the same release or later.** Against an older
+  one it refuses to submit, since those safeguards would be missing.
 - **It validates before paying.** Everything it sends ends up in the paid
   prompt, so it's all bounded: an http(s) URL with a real host (up to 2,048
   characters), a title (1-300), an optional company (up to 200), and
@@ -69,9 +78,10 @@ Takes `url`, `title`, `description` (the posting's full text) and optionally
 - **It's capped.** `MCP_MAX_SUBMISSIONS_PER_DAY` (default **10**) limits paid
   submissions per rolling 24 hours. `-1` is uncapped, and `0` removes the tool.
   Refusals and cache hits don't count, including a cache hit the job-store
-  reports in its answer and a 409 (it refuses before scoring when another
-  producer is already scoring that posting, or the key belongs to a
-  different posting). A submission that reaches the job-store counts even
+  reports in its answer and a 409 the job-store explicitly marks
+  `scored: false` (it refused before scoring: another producer is scoring that
+  posting, or the key belongs to a different posting). A 409 marked
+  `scored: true`, or one that doesn't say, still counts. A submission that reaches the job-store counts even
   if scoring then fails or goes unanswered, because a failed scoring call can
   still be billed. The cap lives in this process: it resets on restart
   and doesn't cover the poller, plugin or overnight agent. A job-store-side

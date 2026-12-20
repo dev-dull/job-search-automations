@@ -68,7 +68,9 @@ The backend URL comes from `--backend` or the `JOB_STORE_URL` env var (default `
 
 Every 409 says whether this request paid for a scoring call (`"scored": true|false`). Scores one posting at a time across every producer, keyed by dedupe key (so two postings sharing a truncated Ashby/Lever/Rippling key also wait on each other, at no cost): a POST for a posting that's being scored right now gets 409 with `"in_flight": true, "scored": false` (check `GET /jobs/score` shortly), instead of paying again. The job-store runs as one process, so this holds for the poller, plugin, overnight agent and MCP server alike.
 
-Refuses (409, before any scoring) a URL whose dedupe key belongs only to a different posting: Ashby, Lever and Rippling keys keep only 8 hex digits of the posting UUID, so two postings can share one, and the new posting would otherwise be merged into the other's row.
+A request sent with `"strict": true` (the MCP server sends it) must use the ATS's own URL when its dedupe key is an ATS's: a page on another host that carries a posting id (`gh_jid`, `ashby_jid`) gets 422, so a submission can't occupy a real listing's key. Precomputed-score writes take the same per-posting claim as scoring.
+
+Refuses (409, before any scoring) a URL whose dedupe key belongs only to a different posting, or that only partly identifies one (an 8-character `ashby_jid` is never assumed to be the stored posting): Ashby, Lever and Rippling keys keep only 8 hex digits of the posting UUID, so two postings can share one, and the new posting would otherwise be merged into the other's row.
 
 Called by the plugin (extract-and-post) and the poller (after filtering). Body:
 

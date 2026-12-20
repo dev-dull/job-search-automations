@@ -158,7 +158,7 @@ class JobStoreClientTest(unittest.TestCase):
         self.assertEqual(headers["Content-Type"], "application/json")
         self.assertEqual(json.loads(body), {"url": "https://x/jobs/1", "title": "T",
                                             "description": "d" * 120,
-                                            "discovered_by": "mcp:test"})
+                                            "discovered_by": "mcp:test", "strict": True})
 
     def test_unscored_url_is_none_not_an_error(self):
         self.assertIsNone(self.client.get_score("https://example.com/x"))
