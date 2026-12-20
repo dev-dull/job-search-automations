@@ -301,6 +301,34 @@ class JobsApiTest(unittest.TestCase):
             "description": "x" * 300})
         self.assertEqual(plain.status_code, 200)
 
+    def test_strict_submissions_need_a_recognised_ats(self):
+        calls = self._fake_scorer()
+        for url in ("https://acme.example/careers/platform-engineer",
+                    "http://10.0.0.1/admin", "http://localhost:5000/jobs"):
+            resp = self.client.post("/jobs/score", json={
+                "url": url, "title": "T", "description": "x" * 300, "strict": True})
+            self.assertEqual(resp.status_code, 422, url)
+            self.assertIs(resp.get_json()["scored"], False)
+        self.assertEqual(calls, [])
+        self.assertEqual(self._jobs("?status=all"), [])
+
+    def test_upsert_looks_up_the_row_inside_its_write_transaction(self):
+        # The row found must be the row written: the lookup runs after
+        # BEGIN IMMEDIATE, so cleanup can't delete it (and a new posting
+        # take its id) between the two.
+        seen = []
+        real = db._match_row
+        def spy(conn, url, dk):
+            seen.append(conn.in_transaction)
+            return real(conn, url, dk)
+        db._match_row = spy
+        try:
+            _job(1)
+            _job(1)
+        finally:
+            db._match_row = real
+        self.assertEqual(seen, [True, True])
+
     def test_strict_submissions_accept_the_eu_greenhouse_host(self):
         self._fake_scorer()
         resp = self.client.post("/jobs/score", json={

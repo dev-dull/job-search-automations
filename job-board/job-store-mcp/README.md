@@ -54,9 +54,13 @@ Takes `url`, `title`, `description` (the posting's full text) and optionally
   the same rule itself: it picks a posting's row by exact URL, then by posting
   identity, and refuses (409, before scoring) a URL whose key belongs only to a
   different posting, so no producer can merge two postings into one row.
-- **It submits only the listing itself.** It asks the job-store for strict
-  handling: a URL whose dedupe key is an ATS's (Greenhouse, Lever, Ashby,
-  Workday, ...) must be on that ATS's own host. A careers page that merely
+- **It submits only ATS postings, from the listing itself.** It asks the
+  job-store for strict handling: the URL must be a recognised ATS posting
+  (Greenhouse, Lever, Ashby, Workday, iCIMS, Rippling, Taleo, LinkedIn) on
+  that ATS's own host. Other URLs, a company's own careers page included, are
+  refused (422); add those through the inbox plugin. Stored URLs are fetched
+  later by the cleanup sweep, from the job-store's own network, so a token
+  holder mustn't be able to pick arbitrary destinations. A careers page that merely
   carries a posting's id is refused (422), so a submission can't occupy a real
   listing's key with other text and make the poller skip the real one.
   Partial identifiers (e.g. an 8-character `ashby_jid`) are never treated as a

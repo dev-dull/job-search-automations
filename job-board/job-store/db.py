@@ -215,6 +215,10 @@ def upsert_job(*, url, company, title, description, ats_platform, posted_at,
     dk = compute_dedupe_key(url)
     ats_platform = normalize_platform(ats_platform)
     with cursor() as conn:
+        # Take the write lock before looking: the row found below must still
+        # be the row written to (cleanup could otherwise delete it in between
+        # and a new posting take its reusable id).
+        conn.execute("BEGIN IMMEDIATE")
         existing = _match_row(conn, url, dk)
         if existing is _CONFLICT:
             raise KeyConflict(

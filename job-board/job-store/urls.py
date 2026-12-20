@@ -236,6 +236,13 @@ _ATS_HOSTS = {
 }
 
 
+def is_platform_key(key):
+    """True if `key` is an ATS's dedupe key (gh:, ashby:, wd:, ...), not a
+    plain canonical URL."""
+    return (key or "").split(":", 1)[0] in _ATS_HOSTS and ":" in (key or "") \
+        and not (key or "").startswith(("http:", "https:"))
+
+
 def on_ats_host(url, key):
     """True if `url` is on the ATS host its platform `key` belongs to, or the
     key isn't a platform key at all (a plain URL identifies only itself)."""

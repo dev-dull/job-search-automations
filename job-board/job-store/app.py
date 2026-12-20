@@ -26,7 +26,8 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 
 import db
 import ranking
-from urls import (TRUNCATED_UUID_KEYS, canonicalize_url, compute_dedupe_key, on_ats_host,
+from urls import (TRUNCATED_UUID_KEYS, canonicalize_url, compute_dedupe_key, is_platform_key,
+                  on_ats_host,
                   posting_uuid, same_posting as _same_posting_uuid)
 
 
@@ -532,6 +533,14 @@ def score_job():
     # would make the poller treat the real listing as already seen.
     if payload.get("strict"):
         key = compute_dedupe_key(url)
+        # Only a recognised ATS posting: a plain URL would be stored and later
+        # fetched by the cleanup liveness sweep from this network, so a
+        # strict submitter mustn't be able to choose arbitrary destinations.
+        if not is_platform_key(key):
+            return jsonify({"error": "only postings on a recognised ATS (Greenhouse, "
+                                     "Lever, Ashby, Workday, iCIMS, Rippling, Taleo, "
+                                     "LinkedIn) can be submitted; add others through "
+                                     "the inbox plugin", "scored": False}), 422
         if not on_ats_host(url, key):
             return jsonify({"error": "submit the posting's own ATS URL (e.g. "
                                      "boards.greenhouse.io/..., jobs.lever.co/...), not "

@@ -274,7 +274,7 @@ def build_server(client: JobStoreClient, write_limit: SlidingWindow,
 
         @mcp.tool(annotations=SUBMIT)
         async def submit_posting(
-            url: Annotated[str, Field(description="the posting's own URL, ideally on the ATS (Greenhouse, Lever, Ashby, Workday, ...)")],
+            url: Annotated[str, Field(description="the posting's own URL on its ATS (Greenhouse, Lever, Ashby, Workday, iCIMS, Rippling, Taleo or LinkedIn); other URLs are refused")],
             title: Annotated[str, Field(description="the job title")],
             description: Annotated[str, Field(description=f"the posting's full text, {MIN_DESCRIPTION_CHARS}-{MAX_DESCRIPTION_CHARS} characters")],
             ctx: Context,
