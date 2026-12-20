@@ -350,8 +350,11 @@ def build_server(client: JobStoreClient, write_limit: SlidingWindow,
                         job = await call(client.get_job, seen["id"])
                     except ToolError as err:
                         refuse(f"couldn't read the board's stored result: {err}")
-                    if seen.get("row_url") and job.get("url") != seen["row_url"]:
-                        # The id was reused between the two reads.
+                    if (seen.get("row_url") and job.get("url") != seen["row_url"]) \
+                            or job.get("fit_score") is None:
+                        # The id was reused between the two reads, or the row
+                        # was replaced by an unscored copy: don't report a
+                        # verdict the board no longer holds.
                         refuse("the board changed while this was being checked; try again")
                     record(True, cached=True, job_id=seen["id"])
                     in_doubt.pop(key, None)   # it did get stored

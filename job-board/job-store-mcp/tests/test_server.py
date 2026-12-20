@@ -30,7 +30,7 @@ WRITES = {"dismiss_job", "record_outcome", "mark_applied"}
 class FakeClient:
     def __init__(self):
         self.calls = []
-        self.job = {"id": 1, "title": "Role", "status": "discovered", "referral": 1,
+        self.job = {"id": 1, "title": "Role", "status": "discovered", "fit_score": 80, "referral": 1,
                     "callback": 0, "callback_at": None, "ghosted": 0, "rejected": 0,
                     "offer": 0, "notes": "met at a meetup", "analysis_json": "{...}",
                     "branch": "acme-20261219", "applied_at": "2026-12-19 10:00:00"}
@@ -296,6 +296,19 @@ class SubmitPostingTest(unittest.TestCase):
                                   "row_url": "https://boards.greenhouse.io/acme/jobs/1"}
         try:
             # FakeClient.get_job's row has no url, i.e. not the checked row
+            _, err, audit = self.submit()
+        finally:
+            FakeClient.seen_answer = {"seen": False, "row_url": None, "api": 2}
+        self.assertIn("changed while", str(err))
+        self.assertFalse(audit[0]["ok"])
+
+    def test_cached_row_must_still_hold_a_score(self):
+        # Cleanup can delete the scored row and an unscored copy of the same
+        # URL take its id: that isn't a stored verdict.
+        self.build()
+        FakeClient.seen_answer = {"seen": True, "id": 1, "scored": True, "row_url": None, "api": 2}
+        self.client.job = dict(self.client.job, fit_score=None)
+        try:
             _, err, audit = self.submit()
         finally:
             FakeClient.seen_answer = {"seen": False, "row_url": None, "api": 2}

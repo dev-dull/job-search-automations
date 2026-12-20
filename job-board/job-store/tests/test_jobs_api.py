@@ -433,6 +433,23 @@ class JobsApiTest(unittest.TestCase):
         self.assertEqual(resp.status_code, 200)   # the partial one didn't block it
         self.assertEqual(len(calls), 1)
 
+    def test_strict_keys_come_from_the_full_lower_case_uuid(self):
+        # A partial ashby_jid beside a full path UUID, or an upper-case UUID,
+        # would key the same posting differently and pay for it twice.
+        calls = self._fake_scorer()
+        self._fake_fetcher()
+        uuid = "abcdef12-90ab-cdef-1234-567890abcdef"
+        for bad in (f"https://jobs.ashbyhq.com/acme/{uuid}?ashby_jid=12345678",
+                    f"https://jobs.ashbyhq.com/acme/{uuid.upper()}",
+                    f"https://jobs.lever.co/acme/{uuid.upper()}"):
+            resp = self.client.post("/jobs/score", json={"url": bad, "strict": True})
+            self.assertEqual(resp.status_code, 422, bad)
+            self.assertIs(resp.get_json()["scored"], False)
+        resp = self.client.post("/jobs/score", json={
+            "url": f"https://jobs.ashbyhq.com/acme/{uuid}", "strict": True})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(len(calls), 1)
+
     # --- strict submissions read the listing themselves -----------------
 
     def test_strict_submission_scores_the_fetched_listing(self):

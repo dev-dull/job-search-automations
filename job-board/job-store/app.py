@@ -658,6 +658,16 @@ def score_job():
             return jsonify({"error": "this URL doesn't carry the posting's full id "
                                      "(UUID); submit the posting's own page URL",
                             "scored": False}), 422
+        # ...and the key must come from that full UUID, written in lower
+        # case. Keys keep the UUID's first stanza as written, so an upper-case
+        # variant, or a partial ashby_jid next to a full path UUID, would key
+        # the same posting differently and it would be paid for twice.
+        if key.startswith(TRUNCATED_UUID_KEYS):
+            full = posting_uuid(url, key)
+            if key != f"{key.split(':', 1)[0]}:{full.split('-')[0]}":
+                return jsonify({"error": "submit the posting's URL with its full id "
+                                         "(UUID) in lower case and no partial "
+                                         "ashby_jid", "scored": False}), 422
         if not adapters.can_fetch(key):
             return jsonify({"error": "the job-store can't read postings from this ATS "
                                      "(Taleo, LinkedIn); add them through the inbox plugin",
