@@ -92,6 +92,14 @@ CREATE TABLE IF NOT EXISTS settings (
 """
 
 
+# An outcomes row that records something the user (or an API client acting
+# for them) entered. Rows like this are never deleted by cleanup or by the
+# startup duplicate merge.
+_OUTCOME_HAS_DATA = """(o.callback != 0 OR o.offer != 0 OR o.referral != 0
+    OR o.rejected != 0 OR o.ghosted != 0
+    OR COALESCE(o.notes, '') != '' OR o.callback_at IS NOT NULL)"""
+
+
 def get_conn():
     # WAL allows one writer at a time; the web app, poller-driven scoring, and
     # rescore.py can all hold it. The default 5s busy timeout let a long poller
@@ -147,19 +155,23 @@ def init_db():
             conn.execute("UPDATE jobs SET dedupe_key = ? WHERE id = ?", (key, r["id"]))
 
     # Merge rows the re-key just made collide (the resurrection duplicates).
-    # Keep the row carrying workflow state (applied/closed — the user's
-    # decision), else the oldest; drop the rest. If MULTIPLE rows carry
-    # workflow state, leave them alone rather than destroy user data.
+    # Keep the row carrying the user's data (applied/closed status, or any
+    # recorded outcome such as a callback date an API client set on an open
+    # row), else the oldest; drop the rest. If MULTIPLE rows carry user data,
+    # leave them alone rather than destroy any of it.
     dupes = conn.execute(
         "SELECT dedupe_key FROM jobs WHERE dedupe_key IS NOT NULL "
         "GROUP BY dedupe_key HAVING COUNT(*) > 1"
     ).fetchall()
     for d in dupes:
         rows = conn.execute(
-            "SELECT id, status FROM jobs WHERE dedupe_key = ? ORDER BY id",
+            f"""SELECT j.id, j.status, EXISTS (SELECT 1 FROM outcomes o
+                    WHERE o.job_id = j.id AND {_OUTCOME_HAS_DATA}) AS has_outcome
+                FROM jobs j WHERE j.dedupe_key = ? ORDER BY j.id""",
             (d["dedupe_key"],),
         ).fetchall()
-        with_state = [r for r in rows if r["status"] in ("applied", "closed")]
+        with_state = [r for r in rows
+                      if r["status"] in ("applied", "closed") or r["has_outcome"]]
         if len(with_state) > 1:
             continue
         keep = (with_state[0] if with_state else rows[0])["id"]
@@ -758,13 +770,10 @@ def set_setting(key, value):
 # recorded outcome data. Used both to list candidates and again at delete
 # time, because the liveness sweep between the two can take a while and the
 # user (or an API client) may act on a row in the meantime.
-_CLEANUP_ELIGIBLE = """
+_CLEANUP_ELIGIBLE = f"""
     j.status IN ('discovered', 'ranked')
     AND NOT EXISTS (
-        SELECT 1 FROM outcomes o WHERE o.job_id = j.id
-          AND (o.callback != 0 OR o.offer != 0 OR o.referral != 0
-               OR o.rejected != 0 OR o.ghosted != 0
-               OR COALESCE(o.notes, '') != '' OR o.callback_at IS NOT NULL))
+        SELECT 1 FROM outcomes o WHERE o.job_id = j.id AND {_OUTCOME_HAS_DATA})
 """
 
 

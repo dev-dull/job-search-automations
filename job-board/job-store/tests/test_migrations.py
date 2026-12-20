@@ -99,6 +99,33 @@ class MigrationTest(unittest.TestCase):
             rows = conn.execute("SELECT id FROM jobs").fetchall()
         self.assertEqual([r["id"] for r in rows], [older])
 
+    def test_open_row_with_outcome_data_survives_the_merge(self):
+        # An API client set a callback date on the newer, still-open row:
+        # that row carries user data, so it wins over the older bare one.
+        with db.cursor() as conn:
+            _seed(conn, f"{RENDER_URL}?source=LinkedIn", RENDER_URL, "ranked", "ashby")
+            newer = _seed(conn, RENDER_URL, "ashby:d52dc923", "discovered", "ashby")
+            conn.execute("INSERT INTO outcomes (job_id, callback_at) VALUES (?, '2026-12-20')",
+                         (newer,))
+        db.init_db()
+        with db.cursor() as conn:
+            rows = conn.execute("SELECT id FROM jobs").fetchall()
+            date = conn.execute("SELECT callback_at FROM outcomes WHERE job_id = ?",
+                                (newer,)).fetchone()
+        self.assertEqual([r["id"] for r in rows], [newer])
+        self.assertEqual(date["callback_at"], "2026-12-20")
+
+    def test_closed_row_and_outcome_row_are_both_kept(self):
+        with db.cursor() as conn:
+            _seed(conn, f"{RENDER_URL}?source=LinkedIn", RENDER_URL, "closed", "ashby")
+            other = _seed(conn, RENDER_URL, "ashby:d52dc923", "discovered", "ashby")
+            conn.execute("INSERT INTO outcomes (job_id, notes) VALUES (?, 'recruiter call')",
+                         (other,))
+        db.init_db()
+        with db.cursor() as conn:
+            n = conn.execute("SELECT COUNT(*) AS n FROM jobs").fetchone()["n"]
+        self.assertEqual(n, 2, "both rows carry user data; neither is dropped")
+
     def test_upsert_normalizes_platform_on_write(self):
         jid = db.upsert_job(url="https://jobs.ashbyhq.com/zapier/aaaaaaaa-1111-2222-3333-444444444444",
                             company=None, title="T", description="d" * 200,
