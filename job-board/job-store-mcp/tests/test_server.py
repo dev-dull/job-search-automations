@@ -281,6 +281,81 @@ class SubmitPostingTest(unittest.TestCase):
             self.assertIsNone(err)
         self.assertIsNone(result.structured_content["submissions_left"])
 
+    def test_cached_row_must_still_be_the_checked_posting(self):
+        self.build()
+        FakeClient.seen_answer = {"seen": True, "id": 1, "scored": True,
+                                  "row_url": "https://boards.greenhouse.io/acme/jobs/1"}
+        try:
+            # FakeClient.get_job's row has no url, i.e. not the checked row
+            _, err, audit = self.submit()
+        finally:
+            FakeClient.seen_answer = {"seen": False}
+        self.assertIn("changed while", str(err))
+        self.assertFalse(audit[0]["ok"])
+
+    def test_preflight_failures_are_audited_and_free(self):
+        self.build()
+        def broken(url):
+            raise JobStoreError("job-store unreachable: down")
+        self.client.seen = broken
+        _, err, audit = self.submit()
+        self.assertIn("nothing was submitted", str(err))
+        self.assertEqual((audit[0]["event"], audit[0]["ok"], audit[0]["submissions_left"]),
+                         ("submit", False, 2))
+
+    def test_unanswered_submission_holds_the_posting_back(self):
+        self.build()
+        def lost(**kw):
+            self.client.calls.append(("submit", kw))
+            raise JobStoreError("no complete answer from the job-store (TimeoutError)")
+        self.client.submit = lost
+        _, err1, _ = self.submit()
+        _, err2, audit = self.submit()
+        self.assertIn("no complete answer", str(err1))
+        self.assertIn("may still be scoring", str(err2))
+        self.assertEqual(sum(c[0] == "submit" for c in self.client.calls), 1)
+        self.assertEqual(audit[0]["submissions_left"], 1)  # the lost one still counts
+
+    def test_a_cached_answer_from_the_post_is_refunded(self):
+        self.build()
+        self.client.submit = lambda **kw: {"id": 5, "status": "ranked", "cached": True}
+        result, err, _ = self.submit()
+        self.assertIsNone(err)
+        self.assertEqual((result.structured_content["spent"],
+                          result.structured_content["submissions_left"]), (False, 2))
+
+    def test_url_host_and_lengths_are_checked(self):
+        self.build()
+        for over in ({"url": "https://:443/jobs/1"}, {"url": "https://acme.example:99999/j"},
+                     {"url": "https://acme.example/" + "a" * 2100},
+                     {"title": "t" * 301}, {"company": "c" * 201}):
+            _, err, _ = self.submit(**over)
+            self.assertIsNotNone(err, over)
+        self.assertEqual(self.client.calls, [])
+
+    def test_submissions_run_one_at_a_time(self):
+        import threading, time as _t
+        self.build(per_day=-1)
+        state = {"now": 0, "max": 0}
+        lock = threading.Lock()
+        def slow(**kw):
+            with lock:
+                state["now"] += 1
+                state["max"] = max(state["max"], state["now"])
+            _t.sleep(0.05)
+            with lock:
+                state["now"] -= 1
+            return {"id": 1, "status": "ranked"}
+        self.client.submit = slow
+        async def many():
+            return await asyncio.gather(*[
+                self.srv.call_tool("submit_posting", {
+                    "url": f"https://boards.greenhouse.io/acme/jobs/{i}", "title": "T",
+                    "description": DESC}) for i in range(4)])
+        with contextlib.redirect_stdout(io.StringIO()):
+            asyncio.run(many())
+        self.assertEqual(state["max"], 1)
+
     def test_zero_removes_the_tool(self):
         self.build(per_day=0)
         names = {t.name for t in asyncio.run(self.srv.list_tools())}

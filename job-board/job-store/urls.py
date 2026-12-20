@@ -176,3 +176,40 @@ def compute_dedupe_key(url):
     # Fall through to canonical URL for non-Greenhouse/Ashby postings. Two
     # URLs that differ only in tracking params / trailing slash converge here.
     return canonicalize_url(url)
+
+
+# --- Posting identity under truncated keys ------------------------------------
+# Ashby, Lever and Rippling dedupe keys keep only the first 8 hex digits of the
+# posting UUID, so two different postings can share a key. These helpers tell
+# them apart where it matters (cache hits, which row a write lands on).
+
+TRUNCATED_UUID_KEYS = ("ashby:", "lever:", "rippling:")
+_POSTING_UUID = re.compile(rf"/({_UUID})(?:/|$)", re.I)
+
+
+def posting_uuid(url):
+    """The posting's own UUID: Ashby's `ashby_jid`, else a UUID path segment
+    (Ashby, Lever, Rippling). Never a UUID in some other query parameter,
+    such as a tracking id. None when there isn't one, or the URL won't
+    parse (pre-scored POSTs can store URLs urlparse rejects)."""
+    try:
+        u = urllib.parse.urlparse(url or "")
+        jid = (urllib.parse.parse_qs(u.query).get("ashby_jid") or [""])[0]
+    except ValueError:
+        return None
+    if re.fullmatch(_UUID, jid, re.I):
+        return jid.lower()
+    m = _POSTING_UUID.search(u.path or "")
+    return m.group(1).lower() if m else None
+
+
+def same_posting(a, b, key):
+    """Whether URLs `a` and `b`, which share dedupe key `key`, name the same
+    posting. Only truncated-UUID keys can be shared by different postings:
+    for them, the posting UUIDs must match when both URLs name one. Other
+    keys (gh:<id>, wd:..., ...) identify the posting in full. An exact URL
+    match is always the same posting."""
+    if a == b or not (key or "").startswith(TRUNCATED_UUID_KEYS):
+        return True
+    ua, ub = posting_uuid(a), posting_uuid(b)
+    return ua is None or ub is None or ua == ub

@@ -101,6 +101,13 @@ class SlidingWindowTest(unittest.TestCase):
         clock.now += 60
         self.assertEqual(w.remaining(), 3)
 
+    def test_refund_gives_back_the_last_event(self):
+        w = guard.SlidingWindow(2, 60, clock=FakeClock())
+        w.try_add(); w.try_add()
+        self.assertFalse(w.try_add())
+        w.refund()
+        self.assertTrue(w.try_add())
+
     def test_try_add_caps_and_recovers(self):
         clock = FakeClock()
         w = guard.SlidingWindow(2, 3600, clock=clock)

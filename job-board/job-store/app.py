@@ -25,7 +25,7 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 
 import db
 import ranking
-from urls import _UUID, canonicalize_url, compute_dedupe_key
+from urls import canonicalize_url, compute_dedupe_key, same_posting as _same_posting_uuid
 
 
 app = Flask(__name__)
@@ -476,6 +476,13 @@ def score_job():
                 "cached": True,
             }), 200
 
+    # Never pay to score a posting that can't be stored: if this URL's dedupe
+    # key belongs only to a different posting (truncated Ashby/Lever/Rippling
+    # keys can collide), the upsert would refuse after the paid call.
+    if db.key_conflict(url):
+        return jsonify({"error": "this URL's dedupe key belongs to a different "
+                                 "posting already on the board; not scoring it"}), 409
+
     # Server-side scoring path: caller (e.g. the poller) didn't compute a
     # score, but did send a JD. Run it through Anthropic here. The plugin
     # currently still scores client-side and sends fit_score+analysis, so it
@@ -509,19 +516,23 @@ def score_job():
     # see ranking.SOFT_GATE_PATTERN.
     gated = ranking.is_gated(analysis) if analysis else None
 
-    job_id = db.upsert_job(
-        url=url,
-        company=company,
-        title=payload.get("title"),
-        description=description,
-        ats_platform=payload.get("ats_platform"),
-        posted_at=posted_at,
-        discovered_by=payload.get("discovered_by", "plugin"),
-        fit_score=fit_score,
-        analysis_json=json.dumps(analysis) if analysis else None,
-        desirability_score=desirability_score,
-        gated=(1 if gated else 0) if gated is not None else None,
-    )
+    try:
+        job_id = db.upsert_job(
+            url=url,
+            company=company,
+            title=payload.get("title"),
+            description=description,
+            ats_platform=payload.get("ats_platform"),
+            posted_at=posted_at,
+            discovered_by=payload.get("discovered_by", "plugin"),
+            fit_score=fit_score,
+            analysis_json=json.dumps(analysis) if analysis else None,
+            desirability_score=desirability_score,
+            gated=(1 if gated else 0) if gated is not None else None,
+        )
+    except db.KeyConflict as err:
+        # A different posting claimed the key while this one was being scored.
+        return jsonify({"error": str(err)}), 409
 
     rank = ranking.compute_rank_score(
         fit_score, posted_at,
@@ -672,6 +683,9 @@ def job_seen():
         "dedupe_key": key,
         "seen": bool(rows),
         "id": row["id"] if row else None,
+        # The matched row's stored URL: a caller that later fetches the row
+        # by id can confirm it's still this posting (ids can be reused).
+        "row_url": row["url"] if row else None,
         "status": row["status"] if row else None,
         "scored": bool(row and row.get("fit_score") is not None),
         "ambiguous": len(same) > 1,
@@ -709,45 +723,11 @@ def _api_target(job_id):
 
 
 SQLITE_MAX_ID = 2**63 - 1
-_POSTING_UUID = re.compile(rf"/({_UUID})(?:/|$)", re.I)
 
 
 def _valid_id(job_id):
     """Flask's int converter accepts ids SQLite can't bind (OverflowError)."""
     return 0 < job_id <= SQLITE_MAX_ID
-
-
-def _posting_uuid(url):
-    """The posting's own UUID: Ashby's `ashby_jid`, else a UUID path segment
-    (Ashby, Lever, Rippling). Never a UUID in some other query parameter,
-    such as a tracking id. None when there isn't one, or the URL won't
-    parse (pre-scored POSTs can store URLs urlparse rejects)."""
-    from urllib.parse import parse_qs, urlparse
-    try:
-        u = urlparse(url or "")
-        jid = (parse_qs(u.query).get("ashby_jid") or [""])[0]
-    except ValueError:
-        return None
-    if re.fullmatch(_UUID, jid, re.I):
-        return jid.lower()
-    m = _POSTING_UUID.search(u.path or "")
-    return m.group(1).lower() if m else None
-
-
-# Providers whose dedupe key keeps only the first 8 hex digits of the posting
-# UUID (urls.compute_dedupe_key), so two postings can share a key.
-_TRUNCATED_UUID_KEYS = ("ashby:", "lever:", "rippling:")
-
-
-def _same_posting_uuid(a, b, key):
-    """For truncated-UUID keys, the posting UUIDs must match when both URLs
-    name one. Other keys (gh:<id>, wd:..., ...) already identify the posting
-    in full, and their URLs may carry unrelated UUIDs, so they aren't compared.
-    An exact match with the stored URL is always the same posting."""
-    if a == b or not (key or "").startswith(_TRUNCATED_UUID_KEYS):
-        return True
-    ua, ub = _posting_uuid(a), _posting_uuid(b)
-    return ua is None or ub is None or ua == ub
 
 
 def _apply_refusal(row):

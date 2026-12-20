@@ -215,9 +215,11 @@ def upsert_job(*, url, company, title, description, ats_platform, posted_at,
     dk = compute_dedupe_key(url)
     ats_platform = normalize_platform(ats_platform)
     with cursor() as conn:
-        existing = conn.execute(
-            "SELECT id FROM jobs WHERE dedupe_key = ? OR url = ?", (dk, url)
-        ).fetchone()
+        existing = _match_row(conn, url, dk)
+        if existing is _CONFLICT:
+            raise KeyConflict(
+                f"{url} shares dedupe key {dk} with a different posting; not "
+                "merging it into that row")
         if existing:
             conn.execute(
                 """
@@ -268,17 +270,54 @@ def get_job(job_id):
         ).fetchone()
 
 
+class KeyConflict(Exception):
+    """The URL's dedupe key belongs only to a different posting."""
+
+
+_CONFLICT = object()
+
+
+def _match_row(conn, url, dk):
+    """The row for this posting, by identity rather than key alone:
+
+    1. a row with exactly this URL;
+    2. else a row with the same dedupe key that is the same posting
+       (urls.same_posting: for Ashby/Lever/Rippling's truncated keys the
+       posting UUIDs must match);
+    3. else None if no row has the key, or _CONFLICT if rows have the key
+       but every one of them is a different posting.
+
+    Ordered by id, so the result is stable. Same posting served from
+    different hosts (embed wrapper vs. Greenhouse-direct) still lands on one
+    row; two postings that merely share a truncated key never do."""
+    from urls import same_posting
+    row = conn.execute("SELECT * FROM jobs WHERE url = ? ORDER BY id LIMIT 1",
+                       (url,)).fetchone()
+    if row:
+        return row
+    rows = conn.execute("SELECT * FROM jobs WHERE dedupe_key = ? ORDER BY id",
+                        (dk,)).fetchall()
+    for r in rows:
+        if same_posting(url, r["url"], dk):
+            return r
+    return _CONFLICT if rows else None
+
+
+def key_conflict(url):
+    """True if `url`'s dedupe key is held only by different postings."""
+    from urls import compute_dedupe_key
+    with cursor() as conn:
+        return _match_row(conn, url, compute_dedupe_key(url)) is _CONFLICT
+
+
 def get_job_by_url(url):
-    """Lookup by dedupe key derived from `url`. Same posting served from
-    different hosts (embed wrapper vs. Greenhouse-direct) lands on the same
-    row. Falls back to URL match for rows that haven't been backfilled yet."""
+    """The row for this posting (see _match_row), or None, including when the
+    key belongs only to a different posting."""
     from urls import compute_dedupe_key
     dk = compute_dedupe_key(url)
     with cursor() as conn:
-        row = conn.execute(
-            "SELECT * FROM jobs WHERE dedupe_key = ? OR url = ?", (dk, url)
-        ).fetchone()
-        return dict(row) if row else None
+        row = _match_row(conn, url, dk)
+        return dict(row) if row and row is not _CONFLICT else None
 
 
 def list_jobs(*, statuses=None, order="rank_score DESC NULLS LAST",

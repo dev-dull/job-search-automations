@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 from typing import Annotated, Any
 
 import anyio
@@ -90,13 +91,24 @@ MAX_DESCRIPTION_CHARS = 30_000
 DAY_SEC = 24 * 3600
 
 
+MAX_URL_CHARS = 2048
+MAX_TITLE_CHARS = 300
+MAX_COMPANY_CHARS = 200
+# After a submission goes unanswered, its posting may still be scoring (the
+# job-store stores the row only after the paid call returns). Refuse that
+# posting again for this long, so a retry can't pay a second time.
+IN_DOUBT_SEC = 15 * 60
+
+
 def _http_url(value: str) -> bool:
+    """An http(s) URL with a real host (and a valid port, if any)."""
     from urllib.parse import urlparse
     try:
         u = urlparse(value)
+        u.port  # raises ValueError for a malformed port
     except ValueError:
         return False
-    return u.scheme in ("http", "https") and bool(u.netloc)
+    return u.scheme in ("http", "https") and bool(u.hostname)
 
 
 def build_server(client: JobStoreClient, write_limit: SlidingWindow,
@@ -242,6 +254,13 @@ def build_server(client: JobStoreClient, write_limit: SlidingWindow,
         uncapped = submissions_per_day < 0
         if not uncapped and submit_limit is None:
             submit_limit = SlidingWindow(submissions_per_day, DAY_SEC)
+        # One submission at a time. Two concurrent submissions of the same
+        # posting would otherwise both pass the dedupe check and both pay,
+        # and each in-flight submission holds one of the job-store's request
+        # threads (it has four) while it waits for the scorer, so serializing
+        # keeps scoring from crowding out the inbox and its health probes.
+        one_at_a_time = anyio.Lock()
+        in_doubt: dict[str, float] = {}   # dedupe key -> refuse until (monotonic)
 
         def left():
             return None if uncapped else submit_limit.remaining()
@@ -260,20 +279,28 @@ def build_server(client: JobStoreClient, write_limit: SlidingWindow,
             postings the user would plausibly want; check is_seen first if
             unsure. Never use this to apply to anything."""
             who = _client_name(ctx)
-            args = {"url": url, "title": title, "company": company,
+            args = {"url": (url or "")[:MAX_URL_CHARS], "title": (title or "")[:MAX_TITLE_CHARS],
+                    "company": (company or "")[:MAX_COMPANY_CHARS] or None,
                     "description_chars": len(description or "")}
 
+            def record(ok, **extra):
+                audit("submit_posting", args, ok=ok, client=who, event="submit",
+                      submissions_left=left(), **extra)
+
             def refuse(reason, **extra):
-                audit("submit_posting", args, ok=False, client=who, detail=reason,
-                      event="submit", submissions_left=left(), **extra)
+                record(False, detail=reason, **extra)
                 raise ToolError(reason)
 
             url, title = (url or "").strip(), (title or "").strip()
+            company = (company or "").strip() or None
             description = (description or "").strip()
-            if not _http_url(url):
-                refuse("url must be an http(s) URL")
-            if not title:
-                refuse("title can't be blank")
+            # Everything here goes into the paid prompt, so bound all of it.
+            if len(url) > MAX_URL_CHARS or not _http_url(url):
+                refuse(f"url must be an http(s) URL with a host, at most {MAX_URL_CHARS} characters")
+            if not title or len(title) > MAX_TITLE_CHARS:
+                refuse(f"title must be 1-{MAX_TITLE_CHARS} characters")
+            if company and len(company) > MAX_COMPANY_CHARS:
+                refuse(f"company must be at most {MAX_COMPANY_CHARS} characters")
             if len(description) < MIN_DESCRIPTION_CHARS:
                 refuse(f"description is too short to score (under {MIN_DESCRIPTION_CHARS} "
                        "characters); send the posting's full text")
@@ -281,47 +308,71 @@ def build_server(client: JobStoreClient, write_limit: SlidingWindow,
                 refuse(f"description is over {MAX_DESCRIPTION_CHARS} characters; send "
                        "only the posting itself")
 
-            # Dedupe before any spend, by the board's own key.
-            seen = await call(client.seen, url)
-            if seen.get("ambiguous") or (seen.get("seen") and seen.get("id") is None):
-                refuse("the board holds a different posting under this URL's key (or "
-                       "several); add this one by hand rather than risk merging it "
-                       "into the wrong row")
-            if seen.get("id") is not None and seen.get("scored"):
-                job = await call(client.get_job, seen["id"])
-                audit("submit_posting", args, ok=True, client=who, event="submit",
-                      cached=True, job_id=seen["id"], submissions_left=left())
-                return {"cached": True, "spent": False, **_row(job),
-                        "submissions_left": left()}
+            async with one_at_a_time:
+                # Dedupe before any spend, by the board's own key.
+                try:
+                    seen = await call(client.seen, url)
+                except ToolError as err:
+                    refuse(f"couldn't check the board first, so nothing was submitted: {err}")
+                key = seen.get("dedupe_key") or url
+                now = time.monotonic()
+                for k in [k for k, until in in_doubt.items() if until <= now]:
+                    del in_doubt[k]
+                if key in in_doubt:
+                    refuse("an earlier submission of this posting went unanswered and may "
+                           "still be scoring; check is_seen in a few minutes instead of "
+                           "submitting it again")
+                if seen.get("ambiguous") or (seen.get("seen") and seen.get("id") is None):
+                    refuse("the board holds a different posting under this URL's key (or "
+                           "several); add this one by hand rather than risk merging it "
+                           "into the wrong row")
+                if seen.get("id") is not None and seen.get("scored"):
+                    try:
+                        job = await call(client.get_job, seen["id"])
+                    except ToolError as err:
+                        refuse(f"couldn't read the board's stored result: {err}")
+                    if seen.get("row_url") and job.get("url") != seen["row_url"]:
+                        # The id was reused between the two reads.
+                        refuse("the board changed while this was being checked; try again")
+                    record(True, cached=True, job_id=seen["id"])
+                    return {"cached": True, "spent": False, **_row(job),
+                            "submissions_left": left()}
 
-            if not uncapped and not submit_limit.try_add():
-                refuse(f"daily submission cap reached ({submissions_per_day} per 24 hours); "
-                       "each one is a paid scoring call. Ask the user before raising it.")
-            client_tag = "mcp:" + re.sub(r"[^A-Za-z0-9._-]+", "-", (who or "client").split("/")[0])[:40]
-            try:
-                result = await call(lambda: client.submit(
-                    url=url, title=title, description=description,
-                    company=(company or "").strip() or None, discovered_by=client_tag))
-            except ToolError as err:
-                audit("submit_posting", args, ok=False, client=who, detail=str(err),
-                      event="submit", submissions_left=left())
-                raise
-            analysis = result.get("analysis") if isinstance(result.get("analysis"), dict) else {}
-            audit("submit_posting", args, ok=True, client=who, event="submit",
-                  cached=bool(result.get("cached")), job_id=result.get("id"),
-                  submissions_left=left())
-            return {
-                "cached": bool(result.get("cached")),
-                "spent": not result.get("cached"),
-                "id": result.get("id"),
-                "status": result.get("status"),
-                "rank_score": result.get("rank_score"),
-                "fit_score": result.get("fit_score"),
-                "desirability_score": analysis.get("desirability_score"),
-                "summary": analysis.get("candidate_explanation") or analysis.get("summary"),
-                "gate_failures": analysis.get("gate_failures") or [],
-                "submissions_left": left(),
-            }
+                if not uncapped and not submit_limit.try_add():
+                    refuse(f"daily submission cap reached ({submissions_per_day} per 24 hours); "
+                           "each one is a paid scoring call. Ask the user before raising it.")
+                client_tag = "mcp:" + re.sub(r"[^A-Za-z0-9._-]+", "-",
+                                             (who or "client").split("/")[0])[:40]
+                try:
+                    result = await anyio.to_thread.run_sync(lambda: client.submit(
+                        url=url, title=title, description=description,
+                        company=company, discovered_by=client_tag))
+                except JobStoreError as err:
+                    if err.status is None:
+                        # No answer: it may still be scoring, or may have
+                        # been billed. Hold this posting back for a while.
+                        in_doubt[key] = time.monotonic() + IN_DOUBT_SEC
+                    record(False, detail=str(err))
+                    raise ToolError(str(err)) from None
+                cached = bool(result.get("cached"))
+                if cached and not uncapped:
+                    # The job-store answered from its cache: nothing was
+                    # scored, so this attempt doesn't use the allowance.
+                    submit_limit.refund()
+                analysis = result.get("analysis") if isinstance(result.get("analysis"), dict) else {}
+                record(True, cached=cached, job_id=result.get("id"))
+                return {
+                    "cached": cached,
+                    "spent": not cached,
+                    "id": result.get("id"),
+                    "status": result.get("status"),
+                    "rank_score": result.get("rank_score"),
+                    "fit_score": result.get("fit_score"),
+                    "desirability_score": analysis.get("desirability_score"),
+                    "summary": analysis.get("candidate_explanation") or analysis.get("summary"),
+                    "gate_failures": analysis.get("gate_failures") or [],
+                    "submissions_left": left(),
+                }
 
     @mcp.custom_route("/healthz", methods=["GET"])
     async def healthz(request: Request) -> JSONResponse:

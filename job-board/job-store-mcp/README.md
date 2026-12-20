@@ -50,16 +50,28 @@ Takes `url`, `title`, `description` (the posting's full text) and optionally
   nothing. It never sends `force`, `fit_score` or `analysis`, so it can't
   trigger a re-score or plant a score.
 - **It refuses ambiguous URLs.** If the URL's key belongs only to a *different*
-  posting, or to several, the job-store would merge the new posting into the
-  wrong row. Add those by hand.
-- **It validates before paying.** It needs an http(s) URL, a title, and
-  100-30,000 characters of description. Shorter text wouldn't be scored, and
-  the limit bounds what one call costs.
+  posting, or to several, it refuses; add those by hand. The job-store enforces
+  the same rule itself: it picks a posting's row by exact URL, then by posting
+  identity, and refuses (409, before scoring) a URL whose key belongs only to a
+  different posting, so no producer can merge two postings into one row.
+- **It validates before paying.** Everything it sends ends up in the paid
+  prompt, so it's all bounded: an http(s) URL with a real host (up to 2,048
+  characters), a title (1-300), an optional company (up to 200), and
+  100-30,000 characters of description. Shorter text wouldn't be scored.
+- **It runs one submission at a time.** Two submissions of the same posting
+  can't both pass the dedupe check and both pay. Scoring also holds one of the
+  job-store's four request threads while it waits, so running one at a time
+  leaves the others for the inbox and its health probes.
+- **It holds back a posting whose submission went unanswered.** The job-store
+  stores a posting only after the paid call returns, so after a timeout it may
+  still be scoring. That posting is refused for 15 minutes; check `is_seen`
+  rather than resubmit.
 - **It's capped.** `MCP_MAX_SUBMISSIONS_PER_DAY` (default **10**) limits paid
   submissions per rolling 24 hours. `-1` is uncapped, and `0` removes the tool.
-  Cache hits and submissions refused before reaching the job-store don't
-  count. One that reaches the job-store counts even if scoring then fails,
-  because a failed scoring call can still be billed. The cap lives in this process: it resets on restart
+  Refusals and cache hits don't count, including a cache hit the job-store
+  reports in its answer. A submission that reaches the job-store counts even
+  if scoring then fails or goes unanswered, because a failed scoring call can
+  still be billed. The cap lives in this process: it resets on restart
   and doesn't cover the poller, plugin or overnight agent. A job-store-side
   budget for every producer is the stronger guard and is still to come.
 - **It's audited.** Each attempt (paid, cached or refused) writes an

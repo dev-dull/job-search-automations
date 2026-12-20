@@ -66,6 +66,8 @@ The backend URL comes from `--backend` or the `JOB_STORE_URL` env var (default `
 
 ### `POST /jobs/score`
 
+Refuses (409, before any scoring) a URL whose dedupe key belongs only to a different posting: Ashby, Lever and Rippling keys keep only 8 hex digits of the posting UUID, so two postings can share one, and the new posting would otherwise be merged into the other's row.
+
 Called by the plugin (extract-and-post) and the poller (after filtering). Body:
 
 ```json
@@ -98,7 +100,7 @@ One job, decorated like a `GET /jobs` row, including its outcome fields.
 
 ### `GET /jobs/seen?url=<encoded>`
 
-Whether the board already holds this posting, matched by dedupe key (computed server-side, so URL variants and tracking params still match). Returns `{url, dedupe_key, seen, id, status, scored, ambiguous, candidates}`. When several rows share the key, `id` is the exact posting (same stored URL, else the same posting UUID); if that still leaves more than one, `ambiguous` is true and `candidates` lists them. `seen` with `id: null` means the key is known but every row with it is a different posting. Never scores.
+Whether the board already holds this posting, matched by dedupe key (computed server-side, so URL variants and tracking params still match). Returns `{url, dedupe_key, seen, id, row_url, status, scored, ambiguous, candidates}` (`row_url` is the matched row's stored URL). When several rows share the key, `id` is the exact posting (same stored URL, else the same posting UUID); if that still leaves more than one, `ambiguous` is true and `candidates` lists them. `seen` with `id: null` means the key is known but every row with it is a different posting. Never scores.
 
 ### `POST /jobs/<id>/{apply,dismiss,outcome}`
 

@@ -174,6 +174,45 @@ class JobsApiTest(unittest.TestCase):
         self.assertTrue(body["seen"])
         self.assertIsNone(body["id"])
 
+    # -- posting identity under truncated keys (#98) ------------------------
+
+    L1 = "https://jobs.lever.co/acme/1234abcd-1111-2222-3333-444455556666"
+    L2 = "https://jobs.lever.co/acme/1234abcd-9999-8888-7777-666655554444"
+
+    def _lever(self, url, **kw):
+        return db.upsert_job(url=url, company="Acme", title="Role", description="d" * 200,
+                             ats_platform="lever", posted_at=None, discovered_by="test",
+                             fit_score=70, analysis_json="{}", **kw)
+
+    def test_a_colliding_posting_is_never_merged_into_another_row(self):
+        first = self._lever(self.L1)
+        with self.assertRaises(db.KeyConflict):
+            self._lever(self.L2)
+        self.assertIsNone(db.get_job_by_url(self.L2))
+        self.assertEqual(db.get_job_by_url(self.L1)["id"], first)
+        # same posting through another URL form still merges
+        self.assertEqual(self._lever(self.L1 + "?lever-source=x"), first)
+
+    def test_score_post_refuses_a_key_conflict_before_scoring(self):
+        self._lever(self.L1)
+        resp = self.client.post("/jobs/score", json={
+            "url": self.L2, "title": "Other role", "description": "x" * 300,
+            "fit_score": 50, "analysis": {"candidate_score": 50}})
+        self.assertEqual(resp.status_code, 409)
+        self.assertIn("different posting", resp.get_json()["error"])
+        self.assertEqual(len(self._jobs("?status=all")), 1)
+
+    def test_exact_url_wins_among_rows_sharing_a_key(self):
+        first = self._lever(self.L1)
+        with db.cursor() as conn:  # a second retained row under the same key
+            second = conn.execute(
+                "INSERT INTO jobs (url, title, description, status, fit_score, dedupe_key) "
+                "VALUES (?, 'Role', 'd', 'applied', 60, ?)",
+                (self.L2, db.get_job(first)["dedupe_key"])).lastrowid
+        self.assertEqual(db.get_job_by_url(self.L2)["id"], second)
+        self.assertEqual(db.get_job_by_url(self.L1)["id"], first)
+        self.assertEqual(self._lever(self.L2), second)    # the update lands on L2's row
+
     # -- write routes: JSON for API callers, redirect for the browser -------
 
     def test_dismiss_json_and_browser(self):

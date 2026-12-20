@@ -130,6 +130,12 @@ class SlidingWindow:
             self._trim(self._clock())
             return max(0, self.limit - len(self._events))
 
+    def refund(self) -> None:
+        """Give back the most recent event (an attempt that cost nothing)."""
+        with self._lock:
+            if self._events:
+                self._events.pop()
+
     def try_add(self) -> bool:
         """Record an event if there's room; False (and nothing recorded) if not."""
         with self._lock:
