@@ -101,12 +101,29 @@ class SlidingWindowTest(unittest.TestCase):
         clock.now += 60
         self.assertEqual(w.remaining(), 3)
 
-    def test_refund_gives_back_the_last_event(self):
-        w = guard.SlidingWindow(2, 60, clock=FakeClock())
-        w.try_add(); w.try_add()
-        self.assertFalse(w.try_add())
-        w.refund()
-        self.assertTrue(w.try_add())
+    def test_refund_gives_back_that_reservation_only(self):
+        clock = FakeClock()
+        w = guard.SlidingWindow(2, 60, clock=clock)
+        mine = w.reserve()                 # t=1000: a submission starts
+        clock.now += 30
+        w.reserve()                        # t=1030: a concurrent dismiss
+        self.assertIsNone(w.reserve())
+        w.refund(mine)                     # the submission turns out free
+        # The dismiss's slot (t=1030) is still held, so at t=1061 it's still
+        # in the window: had refund() dropped the newest event instead, the
+        # surviving t=1000 event would have aged out and let a third write in.
+        clock.now = 1061
+        self.assertEqual(w.remaining(), 1)
+        self.assertIsNotNone(w.reserve())
+        self.assertIsNone(w.reserve())
+
+    def test_refunding_an_aged_out_token_is_harmless(self):
+        clock = FakeClock()
+        w = guard.SlidingWindow(1, 60, clock=clock)
+        t = w.reserve()
+        clock.now += 61
+        w.refund(t)
+        self.assertEqual(w.remaining(), 1)
 
     def test_try_add_caps_and_recovers(self):
         clock = FakeClock()

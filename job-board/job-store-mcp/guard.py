@@ -130,21 +130,31 @@ class SlidingWindow:
             self._trim(self._clock())
             return max(0, self.limit - len(self._events))
 
-    def refund(self) -> None:
-        """Give back the most recent event (an attempt that cost nothing)."""
-        with self._lock:
-            if self._events:
-                self._events.pop()
-
-    def try_add(self) -> bool:
-        """Record an event if there's room; False (and nothing recorded) if not."""
+    def reserve(self) -> float | None:
+        """Record an event if there's room and return its token (pass it to
+        refund); None, with nothing recorded, if the window is full."""
         with self._lock:
             now = self._clock()
             self._trim(now)
             if len(self._events) >= self.limit:
-                return False
+                return None
             self._events.append(now)
-            return True
+            return now
+
+    def try_add(self) -> bool:
+        """Record an event if there's room; False (and nothing recorded) if not."""
+        return self.reserve() is not None
+
+    def refund(self, token: float) -> None:
+        """Give back the reservation `token` (an attempt that cost nothing).
+        It removes that reservation, not merely the newest event, so a
+        concurrent writer's slot is never given back in its place. Events with
+        the same timestamp expire together, so which of them goes is moot."""
+        with self._lock:
+            try:
+                self._events.remove(token)
+            except ValueError:
+                pass  # already aged out of the window
 
 
 class BearerAuthMiddleware:

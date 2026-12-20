@@ -354,18 +354,22 @@ def build_server(client: JobStoreClient, write_limit: SlidingWindow,
                 # A paid submission is a write too: it takes one hourly write
                 # slot (like dismiss/outcome/apply) and one daily submission
                 # slot. Both are given back if nothing gets scored.
-                if not write_limit.try_add():
+                write_token = write_limit.reserve()
+                if write_token is None:
                     refuse(f"write limit reached ({write_limit.limit} per hour, shared with "
                            "dismiss/outcome/apply); try later")
-                if not uncapped and not submit_limit.try_add():
-                    write_limit.refund()
+                submit_token = None if uncapped else submit_limit.reserve()
+                if not uncapped and submit_token is None:
+                    write_limit.refund(write_token)
                     refuse(f"daily submission cap reached ({submissions_per_day} per 24 hours); "
                            "each one is a paid scoring call. Ask the user before raising it.")
 
                 def give_back():
-                    write_limit.refund()
-                    if not uncapped:
-                        submit_limit.refund()
+                    # This submission's own reservations, not whatever was
+                    # recorded last (another write may have happened since).
+                    write_limit.refund(write_token)
+                    if submit_token is not None:
+                        submit_limit.refund(submit_token)
                 client_tag = "mcp:" + re.sub(r"[^A-Za-z0-9._-]+", "-",
                                              (who or "client").split("/")[0])[:40]
                 try:

@@ -368,6 +368,18 @@ class SubmitPostingTest(unittest.TestCase):
         _, _, audit = self.submit()
         self.assertEqual(audit[0]["submissions_left"], 1)
 
+    def test_a_free_submission_refunds_its_own_write_slot(self):
+        # A dismiss lands while the submission is waiting on the job-store;
+        # the submission then turns out free and must give back its own slot.
+        self.build(per_day=-1, writes_per_hour=2)
+        def cached_after_a_dismiss(**kw):
+            asyncio.run(self.srv.call_tool("dismiss_job", {"job_id": 1, "url": U}))
+            return {"id": 5, "status": "ranked", "cached": True}
+        self.client.submit = cached_after_a_dismiss
+        self.submit()
+        self.assertEqual(self.writes.remaining(), 1)            # the dismiss still counts
+        self.assertEqual([c[0] for c in self.client.calls], ["dismiss"])
+
     def test_url_host_and_lengths_are_checked(self):
         self.build()
         for over in ({"url": "https://:443/jobs/1"}, {"url": "https://acme.example:99999/j"},
