@@ -100,15 +100,22 @@ MAX_COMPANY_CHARS = 200
 IN_DOUBT_SEC = 15 * 60
 
 
+_HOSTNAME = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$")
+
+
 def _http_url(value: str) -> bool:
-    """An http(s) URL with a real host (and a valid port, if any)."""
+    """An http(s) URL with a real host name (letters, digits, dots and
+    hyphens only) and a valid port, if any."""
     from urllib.parse import urlparse
+    if any(c.isspace() for c in value):
+        return False
     try:
         u = urlparse(value)
         u.port  # raises ValueError for a malformed port
     except ValueError:
         return False
-    return u.scheme in ("http", "https") and bool(u.hostname)
+    return (u.scheme in ("http", "https") and bool(u.hostname)
+            and bool(_HOSTNAME.match(u.hostname)))
 
 
 def build_server(client: JobStoreClient, write_limit: SlidingWindow,
@@ -344,9 +351,21 @@ def build_server(client: JobStoreClient, write_limit: SlidingWindow,
                     return {"cached": True, "spent": False, **_row(job),
                             "submissions_left": left()}
 
+                # A paid submission is a write too: it takes one hourly write
+                # slot (like dismiss/outcome/apply) and one daily submission
+                # slot. Both are given back if nothing gets scored.
+                if not write_limit.try_add():
+                    refuse(f"write limit reached ({write_limit.limit} per hour, shared with "
+                           "dismiss/outcome/apply); try later")
                 if not uncapped and not submit_limit.try_add():
+                    write_limit.refund()
                     refuse(f"daily submission cap reached ({submissions_per_day} per 24 hours); "
                            "each one is a paid scoring call. Ask the user before raising it.")
+
+                def give_back():
+                    write_limit.refund()
+                    if not uncapped:
+                        submit_limit.refund()
                 client_tag = "mcp:" + re.sub(r"[^A-Za-z0-9._-]+", "-",
                                              (who or "client").split("/")[0])[:40]
                 try:
@@ -358,20 +377,21 @@ def build_server(client: JobStoreClient, write_limit: SlidingWindow,
                         # No answer: it may still be scoring, or may have
                         # been billed. Hold this posting back for a while.
                         in_doubt[key] = time.monotonic() + IN_DOUBT_SEC
-                    elif (err.status == 409 and err.payload.get("scored") is False
-                          and not uncapped):
-                        # The job-store refused before scoring (another
-                        # producer is scoring it, or its key belongs to a
-                        # different posting) and says so: nothing was spent.
-                        # A 409 that doesn't say scored=false keeps its slot.
-                        submit_limit.refund()
+                    elif (err.status is not None and 400 <= err.status < 500
+                          and err.payload.get("scored") is False):
+                        # The job-store refused before scoring (409: someone
+                        # is scoring it / a different posting holds the key;
+                        # 422: not the ATS's own URL / no full id) and says
+                        # so: nothing was spent. Any refusal that doesn't say
+                        # scored=false keeps its slots.
+                        give_back()
                     record(False, detail=str(err))
                     raise ToolError(str(err)) from None
                 cached = bool(result.get("cached"))
-                if cached and not uncapped:
+                if cached:
                     # The job-store answered from its cache: nothing was
                     # scored, so this attempt doesn't use the allowance.
-                    submit_limit.refund()
+                    give_back()
                 analysis = result.get("analysis") if isinstance(result.get("analysis"), dict) else {}
                 record(True, cached=cached, job_id=result.get("id"))
                 return {

@@ -73,7 +73,9 @@ def main(argv=None) -> int:
         # url-keyed upsert; None fields are COALESCE'd (kept) so we only touch
         # the scored fields.
         try:
-            db.upsert_job(url=r["url"], company=None, title=None, description=None,
+            # Use the id the write landed on: the row may have been removed
+            # and restored under a new id while it was being scored.
+            row_id = db.upsert_job(url=r["url"], company=None, title=None, description=None,
                           ats_platform=None, posted_at=None, discovered_by=None,
                           fit_score=fit, analysis_json=json.dumps(analysis),
                           desirability_score=des, gated=1 if gated else 0)
@@ -87,7 +89,7 @@ def main(argv=None) -> int:
             fit, r["posted_at"], db.get_platform_stats(r["ats_platform"]),
             discovered_at=r["discovered_at"], desirability_score=des,
             gated=gated, company=r["company"])
-        db.update_rank_score(r["id"], rank)
+        db.update_rank_score(row_id, rank)
         done += 1
         print(f"  ~ id={r['id']} fit={fit} desirability={des} rank={rank}")
 

@@ -26,7 +26,8 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 
 import db
 import ranking
-from urls import canonicalize_url, compute_dedupe_key, on_ats_host, same_posting as _same_posting_uuid
+from urls import (TRUNCATED_UUID_KEYS, canonicalize_url, compute_dedupe_key, on_ats_host,
+                  posting_uuid, same_posting as _same_posting_uuid)
 
 
 app = Flask(__name__)
@@ -529,10 +530,19 @@ def score_job():
     # the listing itself: a URL on another host can carry a real posting's
     # platform key (gh_jid / ashby_jid work on any host), and storing it
     # would make the poller treat the real listing as already seen.
-    if payload.get("strict") and not on_ats_host(url, compute_dedupe_key(url)):
-        return jsonify({"error": "submit the posting's own ATS URL (e.g. "
-                                 "boards.greenhouse.io/..., jobs.lever.co/...), not "
-                                 "a page that embeds it", "scored": False}), 422
+    if payload.get("strict"):
+        key = compute_dedupe_key(url)
+        if not on_ats_host(url, key):
+            return jsonify({"error": "submit the posting's own ATS URL (e.g. "
+                                     "boards.greenhouse.io/..., jobs.lever.co/...), not "
+                                     "a page that embeds it", "scored": False}), 422
+        # Ashby/Lever/Rippling keys keep only 8 hex digits: a strict
+        # submission must name the full posting UUID, or a partial URL would
+        # be stored and later block the full one.
+        if key.startswith(TRUNCATED_UUID_KEYS) and not posting_uuid(url):
+            return jsonify({"error": "this URL doesn't carry the posting's full id "
+                                     "(UUID); submit the posting's own page URL",
+                            "scored": False}), 422
 
     # Never pay to score a posting that can't be stored: if this URL's dedupe
     # key belongs only to a different posting (truncated Ashby/Lever/Rippling

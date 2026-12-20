@@ -77,11 +77,14 @@ Takes `url`, `title`, `description` (the posting's full text) and optionally
   rather than resubmit.
 - **It's capped.** `MCP_MAX_SUBMISSIONS_PER_DAY` (default **10**) limits paid
   submissions per rolling 24 hours. `-1` is uncapped, and `0` removes the tool.
-  Refusals and cache hits don't count, including a cache hit the job-store
-  reports in its answer and a 409 the job-store explicitly marks
-  `scored: false` (it refused before scoring: another producer is scoring that
-  posting, or the key belongs to a different posting). A 409 marked
-  `scored: true`, or one that doesn't say, still counts. A submission that reaches the job-store counts even
+  Each paid attempt also takes one slot of the hourly write cap
+  (`MCP_MAX_WRITES_PER_HOUR`, shared with dismiss/outcome/apply), so even an
+  uncapped daily setting is still rate-limited. Refusals and cache hits give
+  both slots back, including a cache hit the job-store reports in its answer
+  and any 409/422 the job-store explicitly marks `scored: false` (it refused
+  before scoring: someone else is scoring that posting, a different posting
+  holds the key, it isn't the ATS's own URL, or it lacks the full posting id).
+  A refusal marked `scored: true`, or one that doesn't say, still counts. A submission that reaches the job-store counts even
   if scoring then fails or goes unanswered, because a failed scoring call can
   still be billed. The cap lives in this process: it resets on restart
   and doesn't cover the poller, plugin or overnight agent. A job-store-side
@@ -90,6 +93,16 @@ Takes `url`, `title`, `description` (the posting's full text) and optionally
   `event: submit` line with the URL, title, description length and the
   remaining allowance. The posting text itself isn't logged.
 - Submitted postings are recorded as `discovered_by: mcp:<client name>`.
+- **Who holds the token matters more with this tool.** Scoring evaluates the
+  submitted text against your resume and preferences, and returns fresh
+  explanations and gate evidence. The token is board-owner access: give it to
+  your own client or agent, not to anyone else.
+- **Other producers and the "being scored" 409.** When two producers hit the
+  same posting at once, the second gets a 409 and moves on. If the first one's
+  scoring then fails, nothing is stored, so the poller picks the posting up on
+  its next run.
+- **Pause submissions while running `rescore.py`.** That script writes straight
+  to SQLite in its own process, outside the job-store's per-posting claim.
 
 ## Safety
 

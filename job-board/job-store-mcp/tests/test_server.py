@@ -191,10 +191,11 @@ class ServerTest(unittest.TestCase):
 class SubmitPostingTest(unittest.TestCase):
     URL = "https://boards.greenhouse.io/acme/jobs/77"
 
-    def build(self, per_day=2):
+    def build(self, per_day=2, writes_per_hour=20):
         import server
         self.client = FakeClient()
-        self.srv = server.build_server(self.client, guard.SlidingWindow(20, 3600),
+        self.writes = guard.SlidingWindow(writes_per_hour, 3600)
+        self.srv = server.build_server(self.client, self.writes,
                                        submissions_per_day=per_day)
 
     def submit(self, **over):
@@ -349,9 +350,28 @@ class SubmitPostingTest(unittest.TestCase):
         _, _, audit = self.submit(url="https://boards.greenhouse.io/acme/jobs/78")
         self.assertEqual(audit[0]["submissions_left"], 0)
 
+    def test_submissions_share_the_hourly_write_cap(self):
+        self.build(per_day=-1, writes_per_hour=1)
+        self.assertIsNone(self.submit()[1])
+        _, err, _ = self.submit(url="https://boards.greenhouse.io/acme/jobs/79")
+        self.assertIn("write limit", str(err))
+        self.assertEqual(sum(c[0] == "submit" for c in self.client.calls), 1)
+
+    def test_a_422_marked_unscored_gives_both_slots_back(self):
+        self.build(per_day=1, writes_per_hour=1)
+        def wrapper(**kw):
+            raise JobStoreError("job-store 422: submit the posting's own ATS URL",
+                                status=422, payload={"scored": False})
+        self.client.submit = wrapper
+        self.submit()
+        self.assertEqual(self.writes.remaining(), 1)
+        _, _, audit = self.submit()
+        self.assertEqual(audit[0]["submissions_left"], 1)
+
     def test_url_host_and_lengths_are_checked(self):
         self.build()
         for over in ({"url": "https://:443/jobs/1"}, {"url": "https://acme.example:99999/j"},
+                     {"url": "https://bad host/jobs/77"}, {"url": "https://bad_host.example/j"},
                      {"url": "https://acme.example/" + "a" * 2100},
                      {"title": "t" * 301}, {"company": "c" * 201}):
             _, err, _ = self.submit(**over)

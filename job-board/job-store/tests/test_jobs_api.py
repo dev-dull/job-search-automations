@@ -301,6 +301,26 @@ class JobsApiTest(unittest.TestCase):
             "description": "x" * 300})
         self.assertEqual(plain.status_code, 200)
 
+    def test_strict_submissions_accept_the_eu_greenhouse_host(self):
+        self._fake_scorer()
+        resp = self.client.post("/jobs/score", json={
+            "url": "https://job-boards.eu.greenhouse.io/acme/jobs/125", "title": "T",
+            "description": "x" * 300, "strict": True})
+        self.assertEqual(resp.status_code, 200)
+
+    def test_strict_submissions_need_the_full_posting_id(self):
+        calls = self._fake_scorer()
+        partial = "https://jobs.ashbyhq.com/acme?ashby_jid=12345678"
+        resp = self.client.post("/jobs/score", json={
+            "url": partial, "title": "T", "description": "x" * 300, "strict": True})
+        self.assertEqual(resp.status_code, 422)
+        self.assertIs(resp.get_json()["scored"], False)
+        full = "https://jobs.ashbyhq.com/acme/12345678-90ab-cdef-1234-567890abcdef"
+        resp = self.client.post("/jobs/score", json={
+            "url": full, "title": "T", "description": "x" * 300, "strict": True})
+        self.assertEqual(resp.status_code, 200)   # the partial one didn't block it
+        self.assertEqual(len(calls), 1)
+
     def test_precomputed_scores_take_the_claim_too(self):
         import app as app_module
         url = "https://boards.greenhouse.io/acme/jobs/62"

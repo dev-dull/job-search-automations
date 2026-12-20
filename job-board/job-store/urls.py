@@ -225,7 +225,7 @@ def same_posting(a, b, key):
 # source (strict submissions) check this.
 _ATS_HOSTS = {
     "gh": ("boards.greenhouse.io", "job-boards.greenhouse.io",
-           "boards-api.greenhouse.io"),
+           "job-boards.eu.greenhouse.io", "boards-api.greenhouse.io"),
     "ashby": ("jobs.ashbyhq.com",),
     "lever": ("jobs.lever.co",),
     "rippling": ("ats.rippling.com",),
