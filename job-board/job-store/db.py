@@ -463,10 +463,13 @@ def mark_applied_guarded(job_id, branch, pin=None):
     transaction, and only if the job is still the row the caller checked
     (`pin`). Returns True if the job was marked."""
     extra, extra_args = _pin_sql(pin)
-    # Never over a recorded rejection: a delayed or retried Apply would put
-    # the job back in the applied list with "rejected" still set.
+    # Only from the discovery pipeline, as the inbox's Apply button allows:
+    # a delayed or retried Apply must not overrule a later dismissal, rewrite
+    # an existing application's branch and timestamp, or reopen a job a
+    # rejection closed.
     sql = ("UPDATE jobs SET status = 'applied', applied_at = CURRENT_TIMESTAMP, "
-           "branch = ? WHERE id = ? AND NOT EXISTS (SELECT 1 FROM outcomes o "
+           "branch = ? WHERE id = ? AND status IN ('discovered', 'ranked') "
+           "AND NOT EXISTS (SELECT 1 FROM outcomes o "
            f"WHERE o.job_id = jobs.id AND o.rejected != 0){extra}")
     args = [branch, job_id, *extra_args]
     with cursor() as conn:
