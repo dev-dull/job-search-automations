@@ -750,6 +750,22 @@ def _same_posting_uuid(a, b, key):
     return ua is None or ub is None or ua == ub
 
 
+def _apply_refusal(row):
+    """Why a JSON Apply can't mark this job applied (409), or None. Mirrors
+    the inbox, which offers Apply only on open (discovered/ranked) jobs."""
+    if row["rejected"]:
+        return jsonify({"error": f"job {row['id']} has a recorded rejection; "
+                                 "clear it before marking the job applied"}), 409
+    if row["status"] == "applied":
+        return jsonify({"error": f"job {row['id']} is already marked applied",
+                        "status": "applied", "branch": row["branch"],
+                        "applied_at": row["applied_at"]}), 409
+    if row["status"] not in ("discovered", "ranked"):
+        return jsonify({"error": f"job {row['id']} is {row['status']}; only open "
+                                 "jobs can be marked applied"}), 409
+    return None
+
+
 def _changed(job_id, url=None):
     return jsonify({"error": f"job {job_id} is a different posting than expected_url, "
                              "or no longer exists", "url": url}), 409
@@ -766,16 +782,17 @@ def apply_job(job_id):
         row, pin, error = _api_target(job_id)
         if error:
             return error
-        if row["rejected"]:
-            return jsonify({"error": f"job {job_id} has a recorded rejection; "
-                                     "clear it before marking the job applied"}), 409
+        refusal = _apply_refusal(row)
+        if refusal:
+            return refusal
         branch = (request.form.get("branch") or "").strip() or _generate_branch_name(dict(row))
         if not db.mark_applied_guarded(job_id, branch, pin):
             # Lost a race since the check above: say which one.
             now = db.get_job(job_id)
-            if now and now["rejected"] and (pin is None or now["url"] == pin[1]):
-                return jsonify({"error": f"job {job_id} has a recorded rejection; "
-                                         "clear it before marking the job applied"}), 409
+            if now and (pin is None or now["url"] == pin[1]):
+                refusal = _apply_refusal(now)
+                if refusal:
+                    return refusal
             return _changed(job_id)
         return _done(job_id, "applied")
     row = db.get_job(job_id)

@@ -418,13 +418,27 @@ class JobsApiTest(unittest.TestCase):
         self.assertEqual(self.client.get(f"/jobs/{jid}").get_json()["status"], "closed")
         self.assertFalse(db.mark_applied_guarded(jid, "b"))  # the SQL guard holds too
 
+    def test_apply_only_from_open_jobs(self):
+        jid = _job(1)
+        self.assertEqual(self.client.post(f"/jobs/{jid}/apply", headers=JSON,
+                                          data={"branch": "b1"}).status_code, 200)
+        again = self.client.post(f"/jobs/{jid}/apply", headers=JSON, data={"branch": "b2"})
+        self.assertEqual(again.status_code, 409)
+        self.assertEqual(again.get_json()["branch"], "b1")      # not rewritten
+        other = _job(2)
+        self.client.post(f"/jobs/{other}/dismiss", headers=JSON)
+        late = self.client.post(f"/jobs/{other}/apply", headers=JSON)
+        self.assertEqual(late.status_code, 409)                  # the dismissal stands
+        self.assertEqual(self.client.get(f"/jobs/{other}").get_json()["status"], "closed")
+        self.assertFalse(db.mark_applied_guarded(other, "b"))   # and in SQL too
+
     def test_apply_json_and_second_apply_keeps_outcome(self):
         jid = _job(1)
         resp = self.client.post(f"/jobs/{jid}/apply", headers=JSON)
         self.assertEqual(resp.get_json(), {"id": jid, "status": "applied"})
         self.client.post(f"/jobs/{jid}/outcome", headers=JSON,
                          data={"callback": "1", "referral": "1"})
-        self.client.post(f"/jobs/{jid}/apply", headers=JSON)
+        self.client.post(f"/jobs/{jid}/apply", headers=BROWSER)
         row = self.client.get(f"/jobs/{jid}").get_json()
         self.assertEqual((row["callback"], row["referral"]), (1, 1))
         self.assertEqual(self.client.post("/jobs/9999/apply", headers=JSON).status_code, 404)

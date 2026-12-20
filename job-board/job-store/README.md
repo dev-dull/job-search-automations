@@ -112,7 +112,7 @@ With `Accept: application/json`:
 
 - `outcome` **patches**: only the fields sent change (`1`/`0` for the flags, text for `callback_at`/`notes`), in one statement, so a concurrent update to another field isn't erased.
 - `expected_url` (optional, any URL form of the posting): if it doesn't resolve to the row's dedupe key, the write is refused with 409. SQLite can give a deleted row's id to a new posting, so a caller that picked the id earlier can be sure it still means the same posting. Ashby, Lever and Rippling keys keep only the first 8 hex digits of the posting UUID, so for those, when both URLs name a posting UUID (`ashby_jid` or a UUID path segment), it must match too. The write itself is pinned to the checked row's key and stored URL.
-- `apply` refuses (409) a job with a recorded rejection rather than reopen it.
+- `apply` marks only open (`discovered`/`ranked`) jobs, as the inbox's Apply button does. It refuses (409) a job that's already applied (the answer includes its `branch` and `applied_at`, so a caller that lost a response can tell the first attempt worked), closed, or has a recorded rejection.
 
 **Don't run an older job-store against this database once this release has run, not even one meant only to serve reads.** Older versions lose data that this one keeps:
 
