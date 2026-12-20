@@ -246,4 +246,5 @@ def fetch_posting(url: str) -> dict[str, Any]:
         company=job.get("company_name"),
         posted_at=(job.get("first_published") or job.get("updated_at") or "")[:10] or None,
         location=(job.get("location") or {}).get("name"),
+        identity=f"gh:{jid}",
     )

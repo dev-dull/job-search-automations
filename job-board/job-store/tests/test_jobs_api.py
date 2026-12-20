@@ -512,6 +512,47 @@ class JobsApiTest(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertEqual(self._jobs("?status=all"), [])
 
+    def test_strict_submission_needs_https(self):
+        calls = self._fake_scorer()
+        fetched = self._fake_fetcher()
+        resp = self.client.post("/jobs/score", json={
+            "url": "http://boards.greenhouse.io/acme/jobs/707", "strict": True})
+        self.assertEqual(resp.status_code, 422)
+        self.assertEqual((calls, fetched), ([], []))
+
+    def test_strict_submission_whose_ids_disagree_is_refused(self):
+        # path says posting 111, gh_jid (which the key uses) says 222
+        calls = self._fake_scorer()
+        self._fake_fetcher(listing={"identity": "gh:111"})
+        resp = self.client.post("/jobs/score", json={
+            "url": "https://boards.greenhouse.io/acme/jobs/111?gh_jid=222", "strict": True})
+        self.assertEqual(resp.status_code, 422)
+        self.assertIs(resp.get_json()["fetched"], True)
+        self.assertEqual(calls, [])
+        self.assertEqual(self._jobs("?status=all"), [])
+        # matching ids go through
+        self._fake_fetcher(listing={"identity": "gh:708"})
+        ok = self.client.post("/jobs/score", json={
+            "url": "https://boards.greenhouse.io/acme/jobs/708", "strict": True})
+        self.assertEqual(ok.status_code, 200)
+        self.assertEqual(ok.get_json()["title"], "Listed title")
+
+    def test_strict_fetch_waits_for_a_scoring_slot(self):
+        import app as app_module
+        self._fake_scorer()
+        fetched = self._fake_fetcher()
+        held = [app_module._scoring_slots.acquire(blocking=False)
+                for _ in range(app_module.SCORING_CONCURRENCY)]
+        try:
+            resp = self.client.post("/jobs/score", json={
+                "url": "https://boards.greenhouse.io/acme/jobs/709", "strict": True})
+        finally:
+            for ok in held:
+                if ok:
+                    app_module._scoring_slots.release()
+        self.assertEqual(resp.status_code, 429)
+        self.assertEqual(fetched, [])   # no ATS request while busy
+
     def test_strict_submission_of_a_scored_posting_fetches_nothing(self):
         calls = self._fake_scorer()
         fetched = self._fake_fetcher()

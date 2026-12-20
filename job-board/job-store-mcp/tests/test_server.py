@@ -397,6 +397,32 @@ class SubmitPostingTest(unittest.TestCase):
             self.assertIn(msg, str(err))
             self.assertEqual((audit[0]["submissions_left"], self.writes.remaining()), (1, 1))
 
+    def test_a_failed_ats_fetch_keeps_the_hourly_slot(self):
+        # The daily (paid) slot comes back, but the ATS was asked, so the
+        # hourly write slot stays used: failed fetches are bounded per hour.
+        self.build(per_day=1, writes_per_hour=2)
+        def unreachable(**kw):
+            raise JobStoreError("job-store 502: couldn't read the listing", status=502,
+                                payload={"scored": False, "fetched": True})
+        self.client.submit = unreachable
+        _, _, audit = self.submit()
+        self.assertEqual((audit[0]["submissions_left"], self.writes.remaining()), (1, 1))
+
+    def test_a_cached_answer_carries_the_boards_reasoning(self):
+        self.build()
+        FakeClient.seen_answer = {"seen": True, "id": 1, "scored": True, "row_url": None, "api": 2}
+        self.client.job = dict(self.client.job, analysis_json=json.dumps(
+            {"candidate_strengths": ["Go"], "candidate_deficiencies": ["Rust"],
+             "gate_failures": [], "desirability_score": 60}))
+        try:
+            result, err, _ = self.submit()
+        finally:
+            FakeClient.seen_answer = {"seen": False, "row_url": None, "api": 2}
+        self.assertIsNone(err)
+        out = result.structured_content
+        self.assertEqual((out["candidate_strengths"], out["candidate_deficiencies"],
+                          out["desirability_score"]), (["Go"], ["Rust"], 60))
+
     def test_a_502_that_doesnt_say_keeps_its_slot(self):
         # "scoring failed" may have been billed: keep the slot.
         self.build(per_day=2)

@@ -422,12 +422,13 @@ def fetch_posting(url: str) -> dict[str, Any]:
         raise ValueError(f"unexpected detail response from {host}")
     start = info.get("startDate")
     posted_at = start[:10] if isinstance(start, str) and len(start) >= 10 and start[4] == "-" else None
-    org = detail.get("hiringOrganization") or {}
+    # No company: Workday's hiringOrganization is the legal entity
+    # ("2100 Acme USA"), not the name people use; the scorer's
+    # job_company_name fills it in, as for Lever and Ashby.
     return posting(
         url=url,
         title=info.get("title"),
         description=_strip_html(info.get("jobDescription") or ""),
-        company=org.get("name") if isinstance(org, dict) else None,
         posted_at=posted_at,
         location=info.get("location"),
     )

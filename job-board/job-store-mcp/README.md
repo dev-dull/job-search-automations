@@ -115,7 +115,10 @@ Each new posting makes **one paid scoring call**, so:
   and any refusal the job-store explicitly marks `scored: false` (it refused
   before scoring: someone else is scoring that posting, a different posting
   holds the key, it isn't the ATS's own URL, it lacks the full posting id, the
-  posting is gone, the job-store is busy, or the ATS didn't answer).
+  posting is gone, the job-store is busy, or the ATS didn't answer). When the
+  job-store did ask the ATS (`fetched: true`), only the daily slot comes back:
+  the hourly write slot stays used, so failed fetches are bounded per hour
+  too.
   A refusal marked `scored: true`, or one that doesn't say, still counts. A submission that reaches the job-store counts even
   if scoring then fails or goes unanswered, because a failed scoring call can
   still be billed. The cap lives in this process: it resets on restart

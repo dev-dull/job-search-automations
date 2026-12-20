@@ -34,9 +34,13 @@ def gone_status(err: BaseException) -> bool:
 
 
 def posting(*, url, title, description, company=None, posted_at=None,
-            location=None) -> dict:
-    """The one shape every adapter's fetch_posting returns."""
+            location=None, identity=None) -> dict:
+    """The one shape every adapter's fetch_posting returns. `identity` is the
+    id the adapter actually fetched, when the URL could carry another one
+    elsewhere: 'gh:<id>' for Greenhouse, the full posting UUID for Ashby and
+    Lever. The job-store checks it against the URL's dedupe key."""
     return {
+        "identity": identity,
         "url": url,
         "title": (title or "").strip() or None,
         "description": (description or "").strip(),

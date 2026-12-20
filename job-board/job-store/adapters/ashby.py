@@ -120,9 +120,10 @@ def fetch_description(job: dict[str, Any]) -> str:
 def fetch_posting(url: str) -> dict[str, Any]:
     """The posting at jobs.ashbyhq.com/<org>/<uuid>. Ashby has no per-posting
     API, so this reads the org's board (one request) and picks the posting by
-    its full UUID. Raises PostingGone when the board doesn't exist or doesn't
-    list the posting: the board API is the authority here (the job page is a
-    shell that returns 200 for anything, see posting_dead)."""
+    its full UUID. Raises PostingGone when the board doesn't exist, or lists
+    other postings but not this one: the board API is the authority here (the
+    job page is a shell that returns 200 for anything, see posting_dead). An
+    empty board is an ordinary error."""
     from ._posting import NotAPostingURL, PostingGone, gone_status, posting
 
     m = _POSTING_URL.search(url or "")
@@ -154,5 +155,11 @@ def fetch_posting(url: str) -> dict[str, Any]:
                 description=job.get("descriptionPlain") or _strip_html(job.get("descriptionHtml", "")),
                 posted_at=(job.get("publishedAt") or "")[:10] or None,
                 location=_location_text(job),
+                identity=uuid,
             )
+    # A board that lists other postings but not this one is Ashby's own
+    # "removed" answer (posting_dead relies on the same). An empty board is
+    # not: it can be a glitch or an org mid-migration, so try later.
+    if not jobs:
+        raise ValueError(f"{org!r}'s Ashby board returned no postings")
     raise PostingGone(f"{org!r}'s Ashby board doesn't list posting {uuid}")

@@ -126,4 +126,5 @@ def fetch_posting(url: str) -> dict[str, Any]:
         description=_posting_text(job),
         posted_at=posted_at,
         location=cats.get("location") or job.get("country"),
+        identity=uuid,
     )

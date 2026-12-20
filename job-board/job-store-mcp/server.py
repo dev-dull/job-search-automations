@@ -12,6 +12,7 @@ Run:  MCP_TOKEN=... JOB_STORE_URL=http://job-store:5000 python server.py
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import time
@@ -82,6 +83,18 @@ _OPINION_FIELDS = ("candidate_explanation", "candidate_strengths",
                    "candidate_deficiencies", "candidate_strong_matches",
                    "required_qualification_misses", "career_growth_score",
                    "desirability_explanation", "pace_signals")
+
+
+def _stored_analysis(job: dict) -> dict:
+    """A stored row's analysis as a dict ({} when missing or unreadable)."""
+    raw = job.get("analysis_json")
+    if isinstance(raw, dict):
+        return raw
+    try:
+        parsed = json.loads(raw) if raw else {}
+    except (TypeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
 
 
 def _opinion(result: dict, analysis: dict) -> dict:
@@ -340,7 +353,10 @@ def build_server(client: JobStoreClient, write_limit: SlidingWindow,
                         refuse("the board changed while this was being checked; try again")
                     record(True, cached=True, job_id=seen["id"])
                     in_doubt.pop(key, None)   # it did get stored
-                    return {"cached": True, "spent": False, **_row(job),
+                    return {"cached": True, "spent": False, "id": job.get("id"),
+                            "title": job.get("title"), "company": job.get("company"),
+                            "status": job.get("status"),
+                            **_opinion(job, _stored_analysis(job)),
                             "submissions_left": left()}
 
                 # Checked after the free cache lookup, so a posting whose
@@ -366,10 +382,11 @@ def build_server(client: JobStoreClient, write_limit: SlidingWindow,
                     refuse(f"daily submission cap reached ({submissions_per_day} per 24 hours); "
                            "each one is a paid scoring call. Ask the user before raising it.")
 
-                def give_back():
+                def give_back(write_slot=True):
                     # This submission's own reservations, not whatever was
                     # recorded last (another write may have happened since).
-                    write_limit.refund(write_token)
+                    if write_slot:
+                        write_limit.refund(write_token)
                     if submit_token is not None:
                         submit_limit.refund(submit_token)
                 client_tag = "mcp:" + re.sub(r"[^A-Za-z0-9._-]+", "-",
@@ -388,8 +405,11 @@ def build_server(client: JobStoreClient, write_limit: SlidingWindow,
                         # different posting holds the key; 422: not the ATS's
                         # own URL, the posting is gone, too little text; 429:
                         # busy; 502: the ATS didn't answer). An error that
-                        # doesn't say scored=false keeps its slots.
-                        give_back()
+                        # doesn't say scored=false keeps its slots. If the
+                        # job-store had to ask the ATS (fetched), the hourly
+                        # write slot stays used, so failed fetches are still
+                        # bounded per hour.
+                        give_back(write_slot=not err.payload.get("fetched"))
                     record(False, detail=str(err))
                     raise ToolError(str(err)) from None
                 cached = bool(result.get("cached"))

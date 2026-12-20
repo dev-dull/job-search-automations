@@ -132,6 +132,16 @@ class AshbyTest(unittest.TestCase):
         with self.assertRaises(adapters.PostingGone):
             _fetch(self.URL, body=self._board({"id": "1234abcd-9999-8888-7777-666655554444"}))
 
+    def test_an_empty_board_is_not_proof(self):
+        with self.assertRaises(ValueError) as cm:
+            _fetch(self.URL, body=self._board())
+        self.assertNotIsInstance(cm.exception, adapters.PostingGone)
+
+    def test_reports_the_uuid_it_fetched(self):
+        out, _ = _fetch(self.URL, body=self._board({"id": UUID, "title": "T",
+                                                    "descriptionPlain": "x"}))
+        self.assertEqual(out["identity"], UUID)
+
     def test_unexpected_board_is_an_error(self):
         with self.assertRaises(ValueError) as cm:
             _fetch(self.URL, body={"error": "nope"})
@@ -148,7 +158,7 @@ class WorkdayTest(unittest.TestCase):
         out, seen = _fetch(self.URL, body=detail)
         self.assertEqual(seen, ["https://acme.wd5.myworkdayjobs.com/wday/cxs/acme/External/job/Remote/SRE_R123"])
         self.assertEqual((out["title"], out["description"], out["company"], out["posted_at"]),
-                         ("SRE", "Run it.", "Acme", "2026-12-02"))
+                         ("SRE", "Run it.", None, "2026-12-02"))   # entity name isn't used
 
     def test_removed_is_gone_but_rate_limit_is_not(self):
         with self.assertRaises(adapters.PostingGone):

@@ -13,6 +13,7 @@ the ranked list at /.
 import json
 import re
 import threading
+import urllib.parse
 from datetime import datetime, date, timedelta, timezone
 
 import glob
@@ -448,29 +449,53 @@ STRICT_FIELDS = frozenset({"url", "strict", "discovered_by"})
 MIN_SCORABLE_CHARS = 100
 
 
+# One ATS fetch at a time across the job-store, so strict submissions never
+# hit an ATS host in parallel (Workday's adapter also spaces its calls).
+_fetch_lock = threading.Lock()
+
+
+def _fetched_identity_matches(url, key, listing):
+    """Whether the posting the adapter fetched is the one the URL's dedupe key
+    names. They can differ when a URL carries two ids (a Greenhouse path id
+    and a different gh_jid; an Ashby path UUID and a different ashby_jid):
+    storing one posting's text under the other's key would answer later
+    lookups of the second with the first's score."""
+    fetched = listing.get("identity")
+    if fetched is None:
+        return True   # the adapter reads the same path the key comes from
+    if key.startswith(TRUNCATED_UUID_KEYS):
+        return posting_uuid(url, key) == fetched
+    return key == fetched
+
+
 def _fetch_listing(url):
     """(listing, None) with the posting read from its ATS, or (None, response)
-    refusing the submission. Every refusal says scored: false; only a 'gone'
-    or 'not a posting URL' answer is final (422), anything else is 502: the
-    ATS didn't answer usefully this time, so try later."""
+    refusing the submission. Every refusal says scored: false and fetched:
+    true (the ATS was asked). Only 'gone' or 'not a posting URL' is final
+    (422); anything else is 502: the ATS didn't answer usefully this time, so
+    try later."""
+    def refuse(body, status):
+        return None, (jsonify({**body, "scored": False, "fetched": True}), status)
+    key = compute_dedupe_key(url)
     try:
-        listing = adapters.fetch_posting(url, compute_dedupe_key(url))
+        with _fetch_lock:
+            listing = adapters.fetch_posting(url, key)
     except adapters.PostingGone as err:
-        return None, (jsonify({"error": f"the posting isn't listed any more: {err}",
-                               "gone": True, "scored": False}), 422)
+        return refuse({"error": f"the posting isn't listed any more: {err}", "gone": True}, 422)
     except adapters.NotAPostingURL as err:
-        return None, (jsonify({"error": f"{err}; submit the posting's own page URL",
-                               "scored": False}), 422)
+        return refuse({"error": f"{err}; submit the posting's own page URL"}, 422)
     except Exception as err:  # noqa: BLE001 - any fetch failure is "try later"
         if hasattr(err, "close"):
             err.close()   # an HTTPError holds the response's socket
         app.logger.warning("listing fetch failed for %s: %s", url, err)
-        return None, (jsonify({"error": "couldn't read the listing from the ATS "
-                                        f"({type(err).__name__}); try again later",
-                               "scored": False}), 502)
+        return refuse({"error": "couldn't read the listing from the ATS "
+                                f"({type(err).__name__}); try again later"}, 502)
+    if not _fetched_identity_matches(url, key, listing):
+        return refuse({"error": "this URL names two different postings (its path and "
+                                "a query parameter disagree); submit the posting's "
+                                "own page URL"}, 422)
     if len(listing.get("description") or "") < MIN_SCORABLE_CHARS:
-        return None, (jsonify({"error": "the listing has too little text to score",
-                               "scored": False}), 422)
+        return refuse({"error": "the listing has too little text to score"}, 422)
     return listing, None
 
 
@@ -594,6 +619,12 @@ def score_job():
     # would make the poller treat the real listing as already seen.
     if strict:
         key = compute_dedupe_key(url)
+        # The job-store fetches this URL and stores what comes back under the
+        # posting's identity: plain http would let anyone on the path supply
+        # the listing.
+        if urllib.parse.urlsplit(url).scheme != "https":
+            return jsonify({"error": "submit the posting's https:// URL",
+                            "scored": False}), 422
         # Only a recognised ATS posting: a plain URL would be stored and later
         # fetched by the cleanup liveness sweep from this network, so a
         # strict submitter mustn't be able to choose arbitrary destinations.
@@ -651,6 +682,17 @@ def score_job():
         if db.key_conflict(url):
             return _key_conflict_response()
 
+    if will_score:
+        # Taken before a strict submission's ATS fetch too, so fetches and
+        # scoring together never hold more request threads than the cap and
+        # the inbox stays responsive. Released in teardown however the
+        # request ends.
+        if not _scoring_slots.acquire(blocking=False):
+            return jsonify({"error": "the job-store is busy scoring other postings; "
+                                     "try again in a minute",
+                            "busy": True, "scored": False}), 429
+        g.scoring_slot = True
+
     if strict:
         # Under the claim, so two submissions of one posting can't both fetch
         # it. One request to the ATS; nothing is stored if it fails.
@@ -663,11 +705,6 @@ def score_job():
         posted_at = listing["posted_at"]
 
     if will_score:
-        if not _scoring_slots.acquire(blocking=False):
-            return jsonify({"error": "the job-store is busy scoring other postings; "
-                                     "try again in a minute",
-                            "busy": True, "scored": False}), 429
-        g.scoring_slot = True
         try:
             from anthropic_client import score_job as _score_job
             result = _score_job(
@@ -742,6 +779,7 @@ def score_job():
         "status": actual_status,
         "fit_score": fit_score,
         "company": company,
+        "title": title,
         "analysis": analysis,
     }
     if usage_meta is not None:
