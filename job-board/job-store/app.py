@@ -12,6 +12,7 @@ the ranked list at /.
 
 import json
 import re
+import threading
 from datetime import datetime, date, timedelta, timezone
 
 import glob
@@ -19,7 +20,7 @@ import hashlib
 import os
 import zipfile
 
-from flask import (Flask, abort, jsonify, redirect, render_template, request,
+from flask import (Flask, abort, g, jsonify, redirect, render_template, request,
                    send_file, url_for)
 from werkzeug.middleware.proxy_fix import ProxyFix
 
@@ -389,6 +390,62 @@ def index():
 # Routes — JSON ingest
 # ---------------------------------------------------------------------------
 
+# Postings being scored right now, by identity. The job-store runs as one
+# process (gunicorn -w 1, see the Dockerfile), so an in-memory set covers
+# every producer.
+_scoring_in_flight: set = set()
+_scoring_in_flight_lock = threading.Lock()
+
+
+def _scoring_identity(url):
+    from urls import posting_uuid
+    return f"{compute_dedupe_key(url)}|{posting_uuid(url) or ''}"
+
+
+def _claim_scoring(identity):
+    with _scoring_in_flight_lock:
+        if identity in _scoring_in_flight:
+            return False
+        _scoring_in_flight.add(identity)
+        return True
+
+
+@app.teardown_request
+def _release_scoring_claim(_exc):
+    claim = g.pop("scoring_claim", None)
+    if claim is not None:
+        with _scoring_in_flight_lock:
+            _scoring_in_flight.discard(claim)
+
+
+def _cached_score(url):
+    """The stored score for this posting as a POST /jobs/score answer, or
+    None if it isn't scored yet. Costs nothing."""
+    existing = db.get_job_by_url(url)
+    if existing and existing.get("fit_score") is not None:
+        cached_analysis = db.parse_analysis(existing.get("analysis_json"))
+        stats = db.get_platform_stats(existing.get("ats_platform"))
+        live_rank = ranking.compute_rank_score(
+            existing["fit_score"], existing.get("posted_at"), stats,
+            discovered_at=existing.get("discovered_at"),
+            desirability_score=existing.get("desirability_score"),
+            gated=bool(existing.get("gated")),
+            company=existing.get("company"),
+        )
+        return jsonify({
+            "id": existing["id"],
+            "rank_score": live_rank,
+            "status": existing.get("status"),
+            "fit_score": existing["fit_score"],
+            "company": existing.get("company"),
+            "title": existing.get("title"),
+            "scored_at": existing.get("discovered_at"),
+            "analysis": cached_analysis,
+            "cached": True,
+        }), 200
+    return None
+
+
 @app.route("/jobs/score", methods=["GET", "POST", "OPTIONS"])
 def score_job():
     if request.method == "OPTIONS":
@@ -453,28 +510,9 @@ def score_job():
     # for the canonical URL regardless of which surface discovered it first.
     # The Re-score button passes `force: true` to override.
     if fit_score is None and not force:
-        existing = db.get_job_by_url(url)
-        if existing and existing.get("fit_score") is not None:
-            cached_analysis = db.parse_analysis(existing.get("analysis_json"))
-            stats = db.get_platform_stats(existing.get("ats_platform"))
-            live_rank = ranking.compute_rank_score(
-                existing["fit_score"], existing.get("posted_at"), stats,
-                discovered_at=existing.get("discovered_at"),
-                desirability_score=existing.get("desirability_score"),
-                gated=bool(existing.get("gated")),
-                company=existing.get("company"),
-            )
-            return jsonify({
-                "id": existing["id"],
-                "rank_score": live_rank,
-                "status": existing.get("status"),
-                "fit_score": existing["fit_score"],
-                "company": existing.get("company"),
-                "title": existing.get("title"),
-                "scored_at": existing.get("discovered_at"),
-                "analysis": cached_analysis,
-                "cached": True,
-            }), 200
+        cached = _cached_score(url)
+        if cached:
+            return cached
 
     # Never pay to score a posting that can't be stored: if this URL's dedupe
     # key belongs only to a different posting (truncated Ashby/Lever/Rippling
@@ -490,6 +528,22 @@ def score_job():
     # happen incrementally per SERVER_SIDE_SCORING.md.
     usage_meta = None
     if fit_score is None and description and len(description) >= 100:
+        # One scoring call per posting at a time, across every producer
+        # (poller, plugin, overnight agent, MCP): a second POST for a posting
+        # that's mid-scoring gets a 409 instead of paying again. Released in
+        # _release_scoring_claim when the request ends, however it ends.
+        claim = _scoring_identity(url)
+        if not _claim_scoring(claim):
+            return jsonify({"error": "this posting is being scored right now; "
+                                     "check GET /jobs/score in a minute",
+                            "in_flight": True}), 409
+        g.scoring_claim = claim
+        # Someone may have finished scoring it between the cache check above
+        # and the claim: don't pay again.
+        if not force:
+            cached = _cached_score(url)
+            if cached:
+                return cached
         try:
             from anthropic_client import score_job as _score_job
             result = _score_job(

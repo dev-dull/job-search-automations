@@ -213,6 +213,54 @@ class JobsApiTest(unittest.TestCase):
         self.assertEqual(db.get_job_by_url(self.L1)["id"], first)
         self.assertEqual(self._lever(self.L2), second)    # the update lands on L2's row
 
+    def _fake_scorer(self, delay=0.0, fail=False):
+        import types, time as _t
+        calls = []
+        def score_job(**kw):
+            calls.append(kw["url"])
+            _t.sleep(delay)
+            if fail:
+                raise RuntimeError("boom")
+            return {"fit": {"candidate_score": 77}, "usage": {}}
+        mod = types.ModuleType("anthropic_client")
+        mod.score_job = score_job
+        old = sys.modules.get("anthropic_client")
+        sys.modules["anthropic_client"] = mod
+        self.addCleanup(lambda: sys.modules.__setitem__("anthropic_client", old)
+                        if old else sys.modules.pop("anthropic_client", None))
+        return calls
+
+    def test_one_scoring_call_per_posting_at_a_time(self):
+        import threading
+        calls = self._fake_scorer(delay=0.3)
+        body = {"url": "https://boards.greenhouse.io/acme/jobs/60", "title": "T",
+                "description": "x" * 300}
+        import app as app_module
+        results = []
+        def post():
+            results.append(app_module.app.test_client().post("/jobs/score", json=body))
+        t1 = threading.Thread(target=post); t1.start()
+        import time as _t; _t.sleep(0.1)
+        post()                                   # while the first is still scoring
+        t1.join()
+        codes = sorted(r.status_code for r in results)
+        self.assertEqual(codes, [200, 409])
+        busy = [r for r in results if r.status_code == 409][0].get_json()
+        self.assertTrue(busy["in_flight"])
+        self.assertEqual(len(calls), 1)          # paid once
+        again = self.client.post("/jobs/score", json=body).get_json()
+        self.assertTrue(again["cached"])         # and the next one is free
+        self.assertEqual(len(calls), 1)
+
+    def test_scoring_claim_is_released_after_a_failure(self):
+        self._fake_scorer(fail=True)
+        body = {"url": "https://boards.greenhouse.io/acme/jobs/61", "title": "T",
+                "description": "x" * 300}
+        self.assertEqual(self.client.post("/jobs/score", json=body).status_code, 502)
+        calls = self._fake_scorer()
+        self.assertEqual(self.client.post("/jobs/score", json=body).status_code, 200)
+        self.assertEqual(len(calls), 1)
+
     # -- write routes: JSON for API callers, redirect for the browser -------
 
     def test_dismiss_json_and_browser(self):

@@ -324,6 +324,16 @@ class SubmitPostingTest(unittest.TestCase):
         self.assertEqual((result.structured_content["spent"],
                           result.structured_content["submissions_left"]), (False, 2))
 
+    def test_a_409_from_the_job_store_is_refunded(self):
+        self.build()
+        def busy(**kw):
+            raise JobStoreError("job-store 409: this posting is being scored right now",
+                                status=409)
+        self.client.submit = busy
+        _, err, audit = self.submit()
+        self.assertIn("being scored", str(err))
+        self.assertEqual(audit[0]["submissions_left"], 2)
+
     def test_url_host_and_lengths_are_checked(self):
         self.build()
         for over in ({"url": "https://:443/jobs/1"}, {"url": "https://acme.example:99999/j"},

@@ -352,6 +352,11 @@ def build_server(client: JobStoreClient, write_limit: SlidingWindow,
                         # No answer: it may still be scoring, or may have
                         # been billed. Hold this posting back for a while.
                         in_doubt[key] = time.monotonic() + IN_DOUBT_SEC
+                    elif err.status == 409 and not uncapped:
+                        # The job-store refused before scoring (another
+                        # producer is scoring it, or its key belongs to a
+                        # different posting): nothing was spent.
+                        submit_limit.refund()
                     record(False, detail=str(err))
                     raise ToolError(str(err)) from None
                 cached = bool(result.get("cached"))

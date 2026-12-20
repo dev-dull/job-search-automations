@@ -69,7 +69,9 @@ Takes `url`, `title`, `description` (the posting's full text) and optionally
 - **It's capped.** `MCP_MAX_SUBMISSIONS_PER_DAY` (default **10**) limits paid
   submissions per rolling 24 hours. `-1` is uncapped, and `0` removes the tool.
   Refusals and cache hits don't count, including a cache hit the job-store
-  reports in its answer. A submission that reaches the job-store counts even
+  reports in its answer and a 409 (it refuses before scoring when another
+  producer is already scoring that posting, or the key belongs to a
+  different posting). A submission that reaches the job-store counts even
   if scoring then fails or goes unanswered, because a failed scoring call can
   still be billed. The cap lives in this process: it resets on restart
   and doesn't cover the poller, plugin or overnight agent. A job-store-side
