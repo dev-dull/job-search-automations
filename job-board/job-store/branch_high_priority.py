@@ -109,25 +109,19 @@ def build_job_txt(row: dict) -> str:
     return header + (row.get("description") or "").strip() + "\n"
 
 
-def list_candidates(*, fit_min: float, rank_min: float,
-                    include_mcp: bool = False) -> list[tuple[float, dict]]:
-    """Open, scored rows over the thresholds. Rows an MCP client submitted
-    (discovered_by 'mcp:...') are left out unless include_mcp: their text
-    came from that client, and this script publishes it to the resume repo
-    under the operator's git identity."""
+def list_candidates(*, fit_min: float, rank_min: float) -> list[tuple[float, dict]]:
     with db.cursor() as conn:
         rows = conn.execute(
             """
             SELECT id, company, title, fit_score, desirability_score, gated,
                    posted_at, discovered_at,
-                   ats_platform, url, description, branch, status, discovered_by
+                   ats_platform, url, description, branch, status
             FROM jobs
             WHERE status IN ('discovered','ranked')
               AND fit_score IS NOT NULL
               AND fit_score > ?
-              AND (? OR COALESCE(discovered_by, '') NOT LIKE 'mcp:%')
             """,
-            (fit_min, 1 if include_mcp else 0),
+            (fit_min,),
         ).fetchall()
 
     platform_cache: dict[str | None, tuple] = {}
@@ -230,9 +224,6 @@ def main(argv=None) -> int:
                         help="minimum live rank_score (default: 99)")
     parser.add_argument("--limit", type=int, default=None,
                         help="process at most N candidates")
-    parser.add_argument("--include-mcp", action="store_true",
-                        help="also branch rows an MCP client submitted (their text "
-                             "came from that client; review them first)")
     parser.add_argument("--resume-repo",
                         default=os.environ.get("RESUME_REPO"),
                         help="path to the resume repo. Required: pass --resume-repo "
@@ -253,8 +244,7 @@ def main(argv=None) -> int:
         print(f"Fetching origin/main in {repo} …")
         git(["fetch", "origin", "main"], cwd=repo, capture=True)
 
-    cands = list_candidates(fit_min=args.fit_min, rank_min=args.rank_min,
-                            include_mcp=args.include_mcp)
+    cands = list_candidates(fit_min=args.fit_min, rank_min=args.rank_min)
     if args.limit:
         cands = cands[:args.limit]
     print(f"{len(cands)} candidates (fit > {args.fit_min}, live rank > {args.rank_min}):")

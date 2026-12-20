@@ -196,3 +196,54 @@ def list_jobs(identifier: dict[str, Any]) -> list[dict[str, Any]]:
 def fetch_description(job: dict[str, Any]) -> str:
     """Greenhouse returns descriptions inline; no extra fetch needed."""
     return job.get("description") or ""
+
+
+# ---------------------------------------------------------------------------
+# One posting by URL (strict submissions; see adapters/_posting.py).
+# ---------------------------------------------------------------------------
+
+_BOARD_PATH = re.compile(r"^/(?:v1/boards/)?([^/]+)/jobs/(\d+)/?$")
+
+
+def _strip_escaped_html(s: str) -> str:
+    """The per-job API returns `content` HTML-escaped (&lt;p&gt;...), so
+    unescape before stripping tags; _strip_html alone would leave the tags
+    in as text."""
+    return _strip_html(html.unescape(s or ""))
+
+
+def fetch_posting(url: str) -> dict[str, Any]:
+    """The posting at a Greenhouse board URL (boards.greenhouse.io/<board>/
+    jobs/<id> and its job-boards / boards-api forms), from the per-job API:
+    one request. Raises PostingGone on a 404, ValueError when the URL names
+    no board, and the HTTP error otherwise."""
+    from ._posting import NotAPostingURL, PostingGone, gone_status, posting
+
+    u = urllib.parse.urlsplit(url)
+    m = _BOARD_PATH.match(u.path or "")
+    if not m:
+        raise NotAPostingURL("this Greenhouse URL doesn't name a board and posting "
+                         "(expected /<board>/jobs/<id>)")
+    board, jid = m.group(1), m.group(2)
+    api = BOARDS_API_JOB.format(board=urllib.parse.quote(board, safe=""),
+                                jid=urllib.parse.quote(jid, safe=""))
+    req = urllib.request.Request(api, headers={"User-Agent": "job-store/0.1"})
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT_SEC) as resp:
+            job = json.load(resp)
+    except Exception as err:
+        # EU boards have no API host of their own; a 404 from the main API
+        # for one of them doesn't prove the posting is gone.
+        if gone_status(err) and not (u.hostname or "").endswith(".eu.greenhouse.io"):
+            raise PostingGone(f"Greenhouse has no posting {jid} on board {board!r}") from None
+        raise
+    if not isinstance(job, dict) or job.get("id") is None:
+        raise ValueError("unexpected Greenhouse response")
+    return posting(
+        url=url,
+        title=job.get("title"),
+        description=_strip_escaped_html(job.get("content") or ""),
+        company=job.get("company_name"),
+        posted_at=(job.get("first_published") or job.get("updated_at") or "")[:10] or None,
+        location=(job.get("location") or {}).get("name"),
+    )

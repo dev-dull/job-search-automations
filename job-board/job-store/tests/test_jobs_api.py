@@ -218,6 +218,7 @@ class JobsApiTest(unittest.TestCase):
         calls = []
         def score_job(**kw):
             calls.append(kw["url"])
+            self.scored_with = kw
             _t.sleep(delay)
             if fail:
                 raise RuntimeError("boom")
@@ -229,6 +230,25 @@ class JobsApiTest(unittest.TestCase):
         self.addCleanup(lambda: sys.modules.__setitem__("anthropic_client", old)
                         if old else sys.modules.pop("anthropic_client", None))
         return calls
+
+    def _fake_fetcher(self, listing=None, error=None):
+        """Stand in for the ATS: strict submissions read the listing through
+        adapters.fetch_posting. Returns the list of URLs fetched."""
+        import app as app_module
+        fetched = []
+        def fetch_posting(url, key):
+            fetched.append(url)
+            if error is not None:
+                raise error
+            out = {"url": url, "title": "Listed title", "company": "Acme",
+                   "posted_at": "2026-12-01", "location": "Remote",
+                   "description": "The listing's own text. " * 20}
+            out.update(listing or {})
+            return out
+        real = app_module.adapters.fetch_posting
+        app_module.adapters.fetch_posting = fetch_posting
+        self.addCleanup(setattr, app_module.adapters, "fetch_posting", real)
+        return fetched
 
     def test_one_scoring_call_per_posting_at_a_time(self):
         import threading
@@ -286,14 +306,14 @@ class JobsApiTest(unittest.TestCase):
 
     def test_strict_submissions_need_the_ats_host(self):
         self._fake_scorer()
+        fetched = self._fake_fetcher()
         wrapper = "https://evil.example/careers?gh_jid=123"
-        resp = self.client.post("/jobs/score", json={
-            "url": wrapper, "title": "T", "description": "x" * 300, "strict": True})
+        resp = self.client.post("/jobs/score", json={"url": wrapper, "strict": True})
         self.assertEqual(resp.status_code, 422)
+        self.assertEqual(fetched, [])   # refused before any request to anyone
         self.assertFalse(self.client.get("/jobs/seen", query_string={"url": wrapper}).get_json()["seen"])
         ok = self.client.post("/jobs/score", json={
-            "url": "https://boards.greenhouse.io/acme/jobs/123", "title": "T",
-            "description": "x" * 300, "strict": True})
+            "url": "https://boards.greenhouse.io/acme/jobs/123", "strict": True})
         self.assertEqual(ok.status_code, 200)
         # without strict (the plugin, the poller) wrappers still work as before
         plain = self.client.post("/jobs/score", json={
@@ -303,13 +323,17 @@ class JobsApiTest(unittest.TestCase):
 
     def test_strict_submissions_need_a_recognised_ats(self):
         calls = self._fake_scorer()
+        fetched = self._fake_fetcher()
         for url in ("https://acme.example/careers/platform-engineer",
-                    "http://internal.example/admin", "http://localhost:5000/jobs"):
-            resp = self.client.post("/jobs/score", json={
-                "url": url, "title": "T", "description": "x" * 300, "strict": True})
+                    "http://internal.example/admin", "http://localhost:5000/jobs",
+                    # recognised, but the job-store can't read them itself
+                    "https://www.linkedin.com/jobs/view/4000000001",
+                    "https://acme.taleo.net/careersection/2/jobdetail.ftl?job=1&org=ACME&rid=77"):
+            resp = self.client.post("/jobs/score", json={"url": url, "strict": True})
             self.assertEqual(resp.status_code, 422, url)
             self.assertIs(resp.get_json()["scored"], False)
         self.assertEqual(calls, [])
+        self.assertEqual(fetched, [])
         self.assertEqual(self._jobs("?status=all"), [])
 
     def test_rank_write_is_pinned_to_the_posting(self):
@@ -320,9 +344,10 @@ class JobsApiTest(unittest.TestCase):
 
     def test_platform_comes_from_the_key_when_not_sent(self):
         self._fake_scorer()
+        self._fake_fetcher()
         resp = self.client.post("/jobs/score", json={
             "url": "https://jobs.lever.co/acme/1234abcd-1111-2222-3333-444455556666",
-            "title": "T", "description": "x" * 300, "strict": True})
+            "strict": True})
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(db.get_job(resp.get_json()["id"])["ats_platform"], "lever")
 
@@ -391,23 +416,113 @@ class JobsApiTest(unittest.TestCase):
 
     def test_strict_submissions_accept_the_eu_greenhouse_host(self):
         self._fake_scorer()
+        self._fake_fetcher()
         resp = self.client.post("/jobs/score", json={
-            "url": "https://job-boards.eu.greenhouse.io/acme/jobs/125", "title": "T",
-            "description": "x" * 300, "strict": True})
+            "url": "https://job-boards.eu.greenhouse.io/acme/jobs/125", "strict": True})
         self.assertEqual(resp.status_code, 200)
 
     def test_strict_submissions_need_the_full_posting_id(self):
         calls = self._fake_scorer()
+        self._fake_fetcher()
         partial = "https://jobs.ashbyhq.com/acme?ashby_jid=12345678"
-        resp = self.client.post("/jobs/score", json={
-            "url": partial, "title": "T", "description": "x" * 300, "strict": True})
+        resp = self.client.post("/jobs/score", json={"url": partial, "strict": True})
         self.assertEqual(resp.status_code, 422)
         self.assertIs(resp.get_json()["scored"], False)
         full = "https://jobs.ashbyhq.com/acme/12345678-90ab-cdef-1234-567890abcdef"
-        resp = self.client.post("/jobs/score", json={
-            "url": full, "title": "T", "description": "x" * 300, "strict": True})
+        resp = self.client.post("/jobs/score", json={"url": full, "strict": True})
         self.assertEqual(resp.status_code, 200)   # the partial one didn't block it
         self.assertEqual(len(calls), 1)
+
+    # --- strict submissions read the listing themselves -----------------
+
+    def test_strict_submission_scores_the_fetched_listing(self):
+        calls = self._fake_scorer()
+        fetched = self._fake_fetcher()
+        url = "https://boards.greenhouse.io/acme/jobs/700"
+        resp = self.client.post("/jobs/score", json={
+            "url": url, "strict": True, "discovered_by": "mcp:hermes"})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(fetched, [url])
+        self.assertEqual(calls, [url])
+        self.assertEqual(self.scored_with["title"], "Listed title")
+        self.assertTrue(self.scored_with["description"].startswith("The listing's own text."))
+        row = db.get_job(resp.get_json()["id"])
+        self.assertEqual((row["title"], row["company"], row["posted_at"], row["discovered_by"]),
+                         ("Listed title", "Acme", "2026-12-01", "mcp:hermes"))
+
+    def test_strict_submission_refuses_client_text(self):
+        calls = self._fake_scorer()
+        fetched = self._fake_fetcher()
+        url = "https://boards.greenhouse.io/acme/jobs/701"
+        for extra in ({"description": "x" * 300}, {"title": "T"}, {"fit_score": 90},
+                      {"analysis": {}}, {"force": True}, {"company": "C"}):
+            resp = self.client.post("/jobs/score", json={"url": url, "strict": True, **extra})
+            self.assertEqual(resp.status_code, 422, extra)
+            self.assertIs(resp.get_json()["scored"], False)
+        self.assertEqual((calls, fetched), ([], []))
+        self.assertEqual(self._jobs("?status=all"), [])
+
+    def test_strict_submission_of_a_gone_posting_stores_nothing(self):
+        import adapters
+        calls = self._fake_scorer()
+        self._fake_fetcher(error=adapters.PostingGone("no such posting"))
+        resp = self.client.post("/jobs/score", json={
+            "url": "https://boards.greenhouse.io/acme/jobs/702", "strict": True})
+        self.assertEqual(resp.status_code, 422)
+        body = resp.get_json()
+        self.assertIs(body["scored"], False)
+        self.assertIs(body["gone"], True)
+        self.assertEqual(calls, [])
+        self.assertEqual(self._jobs("?status=all"), [])
+
+    def test_strict_submission_fetch_failure_is_try_later(self):
+        import urllib.error
+        calls = self._fake_scorer()
+        url = "https://boards.greenhouse.io/acme/jobs/703"
+        for err in (urllib.error.HTTPError(url, 429, "Too Many Requests", {}, None),
+                    urllib.error.HTTPError(url, 403, "Forbidden", {}, None),
+                    TimeoutError("timed out"), ValueError("unexpected response")):
+            self._fake_fetcher(error=err)
+            resp = self.client.post("/jobs/score", json={"url": url, "strict": True})
+            self.assertEqual(resp.status_code, 502, err)
+            self.assertIs(resp.get_json()["scored"], False)
+            self.assertNotIn("gone", resp.get_json())
+        self.assertEqual(calls, [])
+        self.assertEqual(self._jobs("?status=all"), [])
+        # the claim was released: a later attempt can go through
+        self._fake_fetcher()
+        resp = self.client.post("/jobs/score", json={"url": url, "strict": True})
+        self.assertEqual(resp.status_code, 200)
+
+    def test_strict_submission_of_a_non_posting_url(self):
+        import adapters
+        self._fake_scorer()
+        self._fake_fetcher(error=adapters.NotAPostingURL("no board in this URL"))
+        resp = self.client.post("/jobs/score", json={
+            "url": "https://boards.greenhouse.io/embed/job_app?token=704", "strict": True})
+        self.assertEqual(resp.status_code, 422)
+        self.assertNotIn("gone", resp.get_json())
+
+    def test_strict_submission_of_a_near_empty_listing(self):
+        calls = self._fake_scorer()
+        self._fake_fetcher(listing={"description": "Apply now."})
+        resp = self.client.post("/jobs/score", json={
+            "url": "https://boards.greenhouse.io/acme/jobs/705", "strict": True})
+        self.assertEqual(resp.status_code, 422)
+        self.assertEqual(calls, [])
+        self.assertEqual(self._jobs("?status=all"), [])
+
+    def test_strict_submission_of_a_scored_posting_fetches_nothing(self):
+        calls = self._fake_scorer()
+        fetched = self._fake_fetcher()
+        url = "https://boards.greenhouse.io/acme/jobs/706"
+        db.upsert_job(url=url, company="Acme", title="T", description="d" * 200,
+                      ats_platform="greenhouse", posted_at=None, discovered_by="poller",
+                      fit_score=70, analysis_json="{}")
+        resp = self.client.post("/jobs/score", json={"url": url, "strict": True})
+        self.assertEqual(resp.status_code, 200)
+        self.assertIs(resp.get_json()["cached"], True)
+        self.assertEqual((calls, fetched), ([], []))
 
     def test_precomputed_scores_take_the_claim_too(self):
         import app as app_module

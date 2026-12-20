@@ -151,13 +151,11 @@ class JobStoreClientTest(unittest.TestCase):
             self.assertIn("may or may not have happened", str(ctx.exception))
 
     def test_submit_posts_json_to_score(self):
-        out = self.client.submit(url="https://x/jobs/1", title="T", description="d" * 120,
-                                 company=None, discovered_by="mcp:test")
+        out = self.client.submit(url="https://x/jobs/1", discovered_by="mcp:test")
         self.assertEqual(out["id"], 9)
         headers, body = Stub.submitted
         self.assertEqual(headers["Content-Type"], "application/json")
-        self.assertEqual(json.loads(body), {"url": "https://x/jobs/1", "title": "T",
-                                            "description": "d" * 120,
+        self.assertEqual(json.loads(body), {"url": "https://x/jobs/1",
                                             "discovered_by": "mcp:test", "strict": True})
 
     def test_unscored_url_is_none_not_an_error(self):

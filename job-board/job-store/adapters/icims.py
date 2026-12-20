@@ -149,3 +149,33 @@ def fetch_description(job: dict[str, Any]) -> str:
     if posted and not job.get("posted_at"):
         job["posted_at"] = posted
     return _strip_html(ld.get("description") or "")
+
+
+# ---------------------------------------------------------------------------
+# One posting by URL (strict submissions; see adapters/_posting.py).
+# ---------------------------------------------------------------------------
+
+def fetch_posting(url: str) -> dict[str, Any]:
+    """The posting at <tenant>.icims.com/jobs/<id>/..., from the page's
+    schema.org JobPosting (the `?in_iframe=1` view): one request. Raises
+    PostingGone on a 404/410; a page without JobPosting data is an error."""
+    from ._posting import PostingGone, gone_status, posting
+
+    sep = "&" if "?" in url else "?"
+    try:
+        page = _http_get(f"{url}{sep}in_iframe=1")
+    except Exception as err:
+        if gone_status(err):
+            raise PostingGone("iCIMS has no posting at this URL") from None
+        raise
+    ld = job_posting_ld(page)
+    if not ld:
+        raise ValueError("the iCIMS page carried no JobPosting data")
+    org = ld.get("hiringOrganization")
+    return posting(
+        url=url,
+        title=html_mod.unescape(str(ld.get("title") or "")),
+        description=_strip_html(ld.get("description") or ""),
+        company=org.get("name") if isinstance(org, dict) else None,
+        posted_at=str(ld.get("datePosted") or "")[:10] or None,
+    )

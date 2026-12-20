@@ -21,7 +21,7 @@ needs no Anthropic key, and never opens the SQLite file.
 | `dismiss_job` | write | close a posting |
 | `record_outcome` | write | referral / callback / ghosted / rejected / offer / notes; only the fields given change |
 | `mark_applied` | write | record that the user applied |
-| `submit_posting` | **paid** | add a posting and score it; capped per day (see below) |
+| `submit_posting` | **paid** | add a posting by its ATS URL and get the board's own opinion of it; capped per day (see below) |
 
 The writes only record decisions the user made, and **none of them can be
 undone through the API**, so they're annotated destructive (and not
@@ -47,10 +47,18 @@ Deliberately absent: re-scoring (`force`), adding or editing companies, the
 > `MCP_MAX_SUBMISSIONS_PER_DAY=0` (Helm: `mcp.maxSubmissionsPerDay: 0`)
 > **before** upgrading.
 
-Takes `url`, `title`, `description` (the posting's full text) and optionally
-`company` and `posted_at` (the listing's date, which feeds the rank's age
-factor), and adds the posting to the board through the job-store's
-`POST /jobs/score`. That makes **one paid scoring call**, so:
+Takes one argument, the posting's `url` on its ATS. The job-store reads the
+listing from the ATS itself (title, company, full text and posted date), then
+scores and stores it through `POST /jobs/score`, and the tool returns the
+board's verdict: rank, fit and desirability scores, the explanations behind
+them, strengths and gaps, and any deal-breakers with quoted evidence.
+
+The client never supplies the posting's text. So what's stored is the real
+listing, and the board's verdict is an independent second opinion: an agent
+that found and judged a posting can compare its own view with the board's
+without the board having read the agent's summary.
+
+Each new posting makes **one paid scoring call**, so:
 
 - **It dedupes first.** If the board already holds a scored posting for that
   URL (by its dedupe key), it returns that result with `spent: false` and costs
@@ -61,11 +69,17 @@ factor), and adds the posting to the board through the job-store's
   the same rule itself: it picks a posting's row by exact URL, then by posting
   identity, and refuses (409, before scoring) a URL whose key belongs only to a
   different posting, so no producer can merge two postings into one row.
-- **It submits only ATS postings, from the listing itself.** It asks the
-  job-store for strict handling: the URL must be a recognised ATS posting
-  (Greenhouse, Lever, Ashby, Workday, iCIMS, Rippling, Taleo, LinkedIn) on
-  that ATS's own host. Other URLs, a company's own careers page included, are
-  refused (422); add those through the inbox plugin. Stored URLs are fetched
+- **It submits only ATS postings the job-store can read.** It asks the
+  job-store for strict handling: the URL must be a posting on Greenhouse,
+  Lever, Ashby, Workday, iCIMS or Rippling, on that ATS's own host. Other
+  URLs (a company's own careers page, LinkedIn, Taleo, job aggregators) are
+  refused (422); add those through the inbox plugin. The job-store makes one
+  request to the ATS per new submission (Ashby: one request for the
+  company's board, since it has no per-posting API). If the ATS says the
+  posting doesn't exist (404/410, Workday's "removed"), the answer is 422 with
+  `gone: true`; if it refuses, rate-limits, times out or returns a page
+  without posting data, the answer is 502 ("try later"). Either way nothing
+  is stored or scored. Stored URLs are fetched
   later by the cleanup sweep, from the job-store's own network, so a token
   holder mustn't be able to pick arbitrary destinations. A careers page that merely
   carries a posting's id is refused (422), so a submission can't occupy a real
@@ -78,17 +92,12 @@ factor), and adds the posting to the board through the job-store's
   confirm the job-store image is this release or later. Before rolling the
   job-store back, set `MCP_MAX_SUBMISSIONS_PER_DAY=0` (or disable the MCP
   server) and let in-flight submissions finish.
-- **`branch_high_priority.py` skips submitted postings by default.** Their
-  text came from the MCP client, and that script publishes it to your resume
-  repo, so they're included only with `--include-mcp` (review them first).
 - **Two different postings can't share a truncated key.** Ashby, Lever and
   Rippling keys keep only 8 hex digits of the posting UUID. If one posting
   holds a key, a different posting with the same prefix is refused, both here
   and by the poller's seen-check, until the keys are widened (#100).
-- **It validates before paying.** Everything it sends ends up in the paid
-  prompt, so it's all bounded: an http(s) URL with a real host (up to 2,048
-  characters), a title (1-300), an optional company (up to 200), and
-  100-30,000 characters of description. Shorter text wouldn't be scored.
+- **It checks the URL first:** an http(s) URL with a real host, up to 2,048
+  characters. A listing with under 100 characters of text isn't scored (422).
 - **It runs one submission at a time.** Two submissions of the same posting
   can't both pass the dedupe check and both pay. Scoring also holds one of the
   job-store's four request threads while it waits, so running one at a time
@@ -103,21 +112,21 @@ factor), and adds the posting to the board through the job-store's
   (`MCP_MAX_WRITES_PER_HOUR`, shared with dismiss/outcome/apply), so even an
   uncapped daily setting is still rate-limited. Refusals and cache hits give
   both slots back, including a cache hit the job-store reports in its answer
-  and any 409/422 the job-store explicitly marks `scored: false` (it refused
+  and any refusal the job-store explicitly marks `scored: false` (it refused
   before scoring: someone else is scoring that posting, a different posting
-  holds the key, it isn't the ATS's own URL, or it lacks the full posting id).
+  holds the key, it isn't the ATS's own URL, it lacks the full posting id, the
+  posting is gone, the job-store is busy, or the ATS didn't answer).
   A refusal marked `scored: true`, or one that doesn't say, still counts. A submission that reaches the job-store counts even
   if scoring then fails or goes unanswered, because a failed scoring call can
   still be billed. The cap lives in this process: it resets on restart
   and doesn't cover the poller, plugin or overnight agent. A job-store-side
   budget for every producer is the stronger guard and is still to come.
 - **It's audited.** Each attempt (paid, cached or refused) writes an
-  `event: submit` line with the URL, title, description length and the
-  remaining allowance. The posting text itself isn't logged.
+  `event: submit` line with the URL and the remaining allowance.
 - Submitted postings are recorded as `discovered_by: mcp:<client name>`.
 - **Who holds the token matters more with this tool.** Scoring evaluates the
-  submitted text against your resume and preferences, and returns fresh
-  explanations and gate evidence. The token is board-owner access: give it to
+  posting against your resume and preferences, and returns fresh explanations
+  and gate evidence. The token is board-owner access: give it to
   your own client or agent, not to anyone else.
 - **Other producers and the "being scored" 409.** When two producers hit the
   same posting at once, the second gets a 409 and moves on. If the first one's

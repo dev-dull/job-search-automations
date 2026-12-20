@@ -23,7 +23,6 @@ import guard  # noqa: E402
 from jobstore import JobStoreError  # noqa: E402
 
 U = "https://boards.greenhouse.io/acme/jobs/1"
-DESC = "A synthetic posting for a platform engineer at Acme. " * 4
 READS = {"search_inbox", "get_job", "get_score", "is_seen", "list_companies"}
 WRITES = {"dismiss_job", "record_outcome", "mark_applied"}
 
@@ -199,8 +198,7 @@ class SubmitPostingTest(unittest.TestCase):
                                        submissions_per_day=per_day)
 
     def submit(self, **over):
-        args = {"url": self.URL, "title": "Platform Engineer", "description": DESC,
-                "company": "Acme", **over}
+        args = {"url": self.URL, **over}
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             try:
@@ -217,26 +215,27 @@ class SubmitPostingTest(unittest.TestCase):
         self.assertIsNone(err)
         kind, kw = self.client.calls[-1]
         self.assertEqual(kind, "submit")
+        self.assertEqual(set(kw), {"url", "discovered_by"})   # the URL, nothing else
         self.assertEqual(kw["url"], self.URL)
         self.assertTrue(kw["discovered_by"].startswith("mcp:"))
         out = result.structured_content
         self.assertEqual((out["id"], out["spent"], out["submissions_left"]), (42, True, 1))
+        # the board's own reasoning comes back for the client to compare
+        self.assertEqual((out["fit_score"], out["desirability_score"],
+                          out["candidate_explanation"], out["gate_failures"]),
+                         (80, 65, "fits", []))
         self.assertEqual(audit[0]["event"], "submit")
-        self.assertEqual(audit[0]["args"]["description_chars"], len(DESC))
-        self.assertNotIn(DESC, json.dumps(audit))  # posting text isn't logged
+        self.assertEqual(audit[0]["args"], {"url": self.URL})
 
-    def test_posted_at_is_validated_and_passed_on(self):
+    def test_the_tool_takes_only_a_url(self):
         self.build()
-        _, err, _ = self.submit(posted_at="last tuesday")
-        self.assertIn("ISO date", str(err))
-        self.assertIsNone(self.submit(posted_at="2026-12-18")[1])
-        self.assertEqual(self.client.calls[-1][1]["posted_at"], "2026-12-18")
+        tools = {t.name: t for t in asyncio.run(self.srv.list_tools())}
+        self.assertEqual(set(tools["submit_posting"].input_schema["properties"]), {"url"})
 
-    def test_payload_never_carries_force_or_a_score(self):
+    def test_payload_never_carries_text_force_or_a_score(self):
         from jobstore import _submit_payload
-        p = _submit_payload("u", "t", "d", None, "mcp:x")
-        self.assertEqual(set(p), {"url", "title", "description", "discovered_by", "strict"})
-        self.assertIs(p["strict"], True)
+        p = _submit_payload("u", "mcp:x")
+        self.assertEqual(p, {"url": "u", "discovered_by": "mcp:x", "strict": True})
 
     def test_known_scored_posting_is_free(self):
         self.build()
@@ -383,6 +382,30 @@ class SubmitPostingTest(unittest.TestCase):
         _, _, audit = self.submit()
         self.assertEqual(audit[0]["submissions_left"], 1)
 
+    def test_any_answer_marked_unscored_is_refunded(self):
+        # 422 gone, 429 busy, 502 the ATS didn't answer: the job-store says
+        # nothing was scored, so nothing was spent.
+        for status, msg in ((422, "the posting isn't listed any more"),
+                            (429, "busy scoring other postings"),
+                            (502, "couldn't read the listing from the ATS")):
+            self.build(per_day=1, writes_per_hour=1)
+            def refused(**kw):
+                raise JobStoreError(f"job-store {status}: {msg}", status=status,
+                                    payload={"scored": False})
+            self.client.submit = refused
+            _, err, audit = self.submit()
+            self.assertIn(msg, str(err))
+            self.assertEqual((audit[0]["submissions_left"], self.writes.remaining()), (1, 1))
+
+    def test_a_502_that_doesnt_say_keeps_its_slot(self):
+        # "scoring failed" may have been billed: keep the slot.
+        self.build(per_day=2)
+        def failed(**kw):
+            raise JobStoreError("job-store 502: scoring failed: boom", status=502)
+        self.client.submit = failed
+        _, _, audit = self.submit()
+        self.assertEqual(audit[0]["submissions_left"], 1)
+
     def test_a_free_submission_refunds_its_own_write_slot(self):
         # A dismiss lands while the submission is waiting on the job-store;
         # the submission then turns out free and must give back its own slot.
@@ -399,8 +422,7 @@ class SubmitPostingTest(unittest.TestCase):
         self.build()
         for over in ({"url": "https://:443/jobs/1"}, {"url": "https://acme.example:99999/j"},
                      {"url": "https://bad host/jobs/77"}, {"url": "https://bad_host.example/j"},
-                     {"url": "https://acme.example/" + "a" * 2100},
-                     {"title": "t" * 301}, {"company": "c" * 201}):
+                     {"url": "https://acme.example/" + "a" * 2100}, {"url": "   "}):
             _, err, _ = self.submit(**over)
             self.assertIsNotNone(err, over)
         self.assertEqual(self.client.calls, [])
@@ -422,8 +444,7 @@ class SubmitPostingTest(unittest.TestCase):
         async def many():
             return await asyncio.gather(*[
                 self.srv.call_tool("submit_posting", {
-                    "url": f"https://boards.greenhouse.io/acme/jobs/{i}", "title": "T",
-                    "description": DESC}) for i in range(4)])
+                    "url": f"https://boards.greenhouse.io/acme/jobs/{i}"}) for i in range(4)])
         with contextlib.redirect_stdout(io.StringIO()):
             asyncio.run(many())
         self.assertEqual(state["max"], 1)
@@ -448,10 +469,7 @@ class SubmitPostingTest(unittest.TestCase):
     def test_validation_before_any_spend(self):
         self.build()
         for over, words in (({"url": "ftp://x/y"}, "http(s)"),
-                            ({"url": "not a url"}, "http(s)"),
-                            ({"title": "  "}, "title"),
-                            ({"description": "too short"}, "too short"),
-                            ({"description": "x" * 30_001}, "over 30000")):
+                            ({"url": "not a url"}, "http(s)")):
             _, err, _ = self.submit(**over)
             self.assertIn(words, str(err), over)
         self.assertEqual(self.client.calls, [])

@@ -162,14 +162,13 @@ class JobStoreClient:
         return self._request("POST", f"/jobs/{int(job_id)}/outcome",
                              form={**fields, "expected_url": expected_url})
 
-    def submit(self, *, url: str, title: str, description: str,
-               company: str | None, discovered_by: str, posted_at: str | None = None):
-        """POST /jobs/score: store the posting and score it (one paid call,
-        unless the job-store already holds a score for this exact URL)."""
+    def submit(self, *, url: str, discovered_by: str):
+        """POST /jobs/score: the job-store reads the posting from its ATS,
+        stores and scores it (one paid call, unless it already holds a score
+        for this posting)."""
         return self._request(
             "POST", "/jobs/score", timeout=SUBMIT_TIMEOUT_SEC,
-            json_body=_submit_payload(url, title, description, company, discovered_by,
-                                      posted_at),
+            json_body=_submit_payload(url, discovered_by),
             check_hint="check with is_seen before submitting it again")
 
     def mark_applied(self, job_id: int, expected_url: str, branch: str | None = None):
@@ -182,20 +181,14 @@ class JobStoreClient:
 
 # -- submissions (paid) ------------------------------------------------------
 
-def _submit_payload(url, title, description, company, discovered_by, posted_at=None):
-    """The only fields a submission sends. Never `force` (re-scoring a known
-    posting is the main way to waste money) and never `fit_score`/`analysis`
-    (the job-store would store a caller-supplied score as if it were real)."""
-    # strict: the job-store must take the posting from the ATS's own URL, not
-    # a page that merely carries its id, so a submission can't occupy a real
-    # listing's key with other content.
-    payload = {"url": url, "title": title, "description": description,
-               "discovered_by": discovered_by, "strict": True}
-    if company:
-        payload["company"] = company
-    if posted_at:
-        payload["posted_at"] = posted_at
-    return payload
+def _submit_payload(url, discovered_by):
+    """The only fields a submission sends: the URL and who found it. The
+    job-store reads the listing itself (strict), so the posting's text, the
+    score and the stored record never come from the client; and never
+    `force` (re-scoring a known posting is the main way to waste money).
+    strict also makes the job-store take the posting only from the ATS's own
+    URL, so a submission can't occupy a real listing's key."""
+    return {"url": url, "discovered_by": discovered_by, "strict": True}
 
 
 def _error_payload(err: urllib.error.HTTPError) -> dict:

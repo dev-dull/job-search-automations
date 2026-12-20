@@ -24,6 +24,7 @@ from flask import (Flask, abort, g, jsonify, redirect, render_template, request,
                    send_file, url_for)
 from werkzeug.middleware.proxy_fix import ProxyFix
 
+import adapters
 import db
 import ranking
 from urls import (TRUNCATED_UUID_KEYS, canonicalize_url, compute_dedupe_key, is_platform_key,
@@ -440,6 +441,39 @@ def _key_conflict_response():
                     "scored": False}), 409
 
 
+# What a strict submission may carry. Anything else (a description, a
+# precomputed score, `force`) is refused rather than ignored, so a client that
+# thinks its text is being used finds out.
+STRICT_FIELDS = frozenset({"url", "strict", "discovered_by"})
+MIN_SCORABLE_CHARS = 100
+
+
+def _fetch_listing(url):
+    """(listing, None) with the posting read from its ATS, or (None, response)
+    refusing the submission. Every refusal says scored: false; only a 'gone'
+    or 'not a posting URL' answer is final (422), anything else is 502: the
+    ATS didn't answer usefully this time, so try later."""
+    try:
+        listing = adapters.fetch_posting(url, compute_dedupe_key(url))
+    except adapters.PostingGone as err:
+        return None, (jsonify({"error": f"the posting isn't listed any more: {err}",
+                               "gone": True, "scored": False}), 422)
+    except adapters.NotAPostingURL as err:
+        return None, (jsonify({"error": f"{err}; submit the posting's own page URL",
+                               "scored": False}), 422)
+    except Exception as err:  # noqa: BLE001 - any fetch failure is "try later"
+        if hasattr(err, "close"):
+            err.close()   # an HTTPError holds the response's socket
+        app.logger.warning("listing fetch failed for %s: %s", url, err)
+        return None, (jsonify({"error": "couldn't read the listing from the ATS "
+                                        f"({type(err).__name__}); try again later",
+                               "scored": False}), 502)
+    if len(listing.get("description") or "") < MIN_SCORABLE_CHARS:
+        return None, (jsonify({"error": "the listing has too little text to score",
+                               "scored": False}), 422)
+    return listing, None
+
+
 def _cached_score(url):
     """The stored score for this posting as a POST /jobs/score answer, or
     None if it isn't scored yet. Costs nothing."""
@@ -518,8 +552,22 @@ def score_job():
         # URL converge to one row (no trailing-slash / tracking-param drift).
         url = canonicalize_url(url)
 
+    # Strict submissions (the MCP server sends strict=true) carry only the
+    # URL: the job-store reads the listing from the ATS itself, so what gets
+    # scored and stored is the real posting, never text the submitter wrote.
+    # That also keeps the board's score an independent opinion of the posting.
+    strict = bool(payload.get("strict"))
+    if strict:
+        extra = sorted(set(payload) - STRICT_FIELDS)
+        if extra:
+            return jsonify({"error": "a strict submission sends only the posting's URL "
+                                     "(the job-store reads the listing itself); "
+                                     f"unexpected fields: {', '.join(extra)}",
+                            "scored": False}), 422
+
     fit_score = payload.get("fit_score")
     analysis = payload.get("analysis")
+    title = payload.get("title")
     # The platform drives per-ATS ranking stats. Producers that don't send it
     # (the MCP server, the plugin) get the one their URL's key implies, so a
     # posting they add first ranks like the poller's would have.
@@ -544,7 +592,7 @@ def score_job():
     # the listing itself: a URL on another host can carry a real posting's
     # platform key (gh_jid / ashby_jid work on any host), and storing it
     # would make the poller treat the real listing as already seen.
-    if payload.get("strict"):
+    if strict:
         key = compute_dedupe_key(url)
         # Only a recognised ATS posting: a plain URL would be stored and later
         # fetched by the cleanup liveness sweep from this network, so a
@@ -565,6 +613,10 @@ def score_job():
             return jsonify({"error": "this URL doesn't carry the posting's full id "
                                      "(UUID); submit the posting's own page URL",
                             "scored": False}), 422
+        if not adapters.can_fetch(key):
+            return jsonify({"error": "the job-store can't read postings from this ATS "
+                                     "(Taleo, LinkedIn); add them through the inbox plugin",
+                            "scored": False}), 422
 
     # Never pay to score a posting that can't be stored: if this URL's dedupe
     # key belongs only to a different posting (truncated Ashby/Lever/Rippling
@@ -579,7 +631,9 @@ def score_job():
     # 409 instead of paying again or overwriting. Released in
     # _release_scoring_claim when the request ends, however it ends.
     usage_meta = None
-    will_score = fit_score is None and description and len(description) >= 100
+    # A strict submission will score whatever the listing says (checked for
+    # length once it's fetched, below).
+    will_score = fit_score is None and (strict or (description and len(description) >= 100))
     if will_score or fit_score is not None:
         claim = _scoring_identity(url)
         if not _claim_scoring(claim):
@@ -597,6 +651,17 @@ def score_job():
         if db.key_conflict(url):
             return _key_conflict_response()
 
+    if strict:
+        # Under the claim, so two submissions of one posting can't both fetch
+        # it. One request to the ATS; nothing is stored if it fails.
+        listing, refusal = _fetch_listing(url)
+        if refusal:
+            return refusal
+        description = listing["description"]
+        title = listing["title"] or title
+        company = listing["company"]
+        posted_at = listing["posted_at"]
+
     if will_score:
         if not _scoring_slots.acquire(blocking=False):
             return jsonify({"error": "the job-store is busy scoring other postings; "
@@ -608,7 +673,7 @@ def score_job():
             result = _score_job(
                 description=description,
                 url=url,
-                title=payload.get("title"),
+                title=title,
                 ats_platform=ats_platform,
             )
             analysis = result["fit"]
@@ -633,7 +698,7 @@ def score_job():
         job_id = db.upsert_job(
             url=url,
             company=company,
-            title=payload.get("title"),
+            title=title,
             description=description,
             ats_platform=ats_platform,
             posted_at=posted_at,
@@ -810,7 +875,8 @@ def job_seen():
         "status": row["status"] if row else None,
         "scored": bool(row and row.get("fit_score") is not None),
         # API level, for clients that depend on this release's guarantees
-        # (2 = strict submissions, identity-checked writes, scoring claim).
+        # (2 = strict submissions that send only a URL and have the job-store
+        # read the listing itself, identity-checked writes, scoring claim).
         "api": 2,
         "ambiguous": len(same) > 1,
         "candidates": [r["id"] for r in same] if len(same) > 1 else [],
