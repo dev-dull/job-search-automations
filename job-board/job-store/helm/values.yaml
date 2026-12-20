@@ -169,7 +169,9 @@ mcp:
   # There is no undo endpoint, so this bounds what a looping agent can do.
   maxWritesPerHour: 20
   # Paid submit_posting calls (each one is an Anthropic scoring call) per
-  # rolling 24 hours. -1 = uncapped, 0 = no submit_posting tool.
+  # rolling 24 hours. -1 = uncapped, 0 = no submit_posting tool. On by
+  # default: when upgrading a deployment that already has MCP enabled, set
+  # this to 0 first if current token holders should only triage.
   maxSubmissionsPerDay: 10
   # After this many failed auth attempts in the window, every request gets
   # 429 until the window rolls.

@@ -424,6 +424,28 @@ class JobsApiTest(unittest.TestCase):
         self.assertEqual(resp.status_code, 409)
         self.assertTrue(resp.get_json()["in_flight"])
 
+    def test_scoring_concurrency_is_capped_in_the_job_store(self):
+        import app as app_module
+        calls = self._fake_scorer()
+        taken = [app_module._scoring_slots.acquire(blocking=False)
+                 for _ in range(app_module.SCORING_CONCURRENCY)]
+        try:
+            resp = self.client.post("/jobs/score", json={
+                "url": "https://boards.greenhouse.io/acme/jobs/63", "title": "T",
+                "description": "x" * 300})
+        finally:
+            for t in taken:
+                if t:
+                    app_module._scoring_slots.release()
+        self.assertEqual(resp.status_code, 429)
+        self.assertEqual((resp.get_json()["busy"], resp.get_json()["scored"]), (True, False))
+        self.assertEqual(calls, [])
+        # and the slot and claim are free again afterwards
+        ok = self.client.post("/jobs/score", json={
+            "url": "https://boards.greenhouse.io/acme/jobs/63", "title": "T",
+            "description": "x" * 300})
+        self.assertEqual(ok.status_code, 200)
+
     def test_scoring_claim_is_released_after_a_failure(self):
         self._fake_scorer(fail=True)
         body = {"url": "https://boards.greenhouse.io/acme/jobs/61", "title": "T",

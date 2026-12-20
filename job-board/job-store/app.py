@@ -398,6 +398,13 @@ def index():
 _scoring_in_flight: set = set()
 _scoring_in_flight_lock = threading.Lock()
 
+# At most this many paid scoring calls at once, whoever sends them. gunicorn
+# runs 4 threads (Dockerfile); a scoring call holds one for as long as the
+# model takes, so without a cap a few slow calls could starve the inbox and
+# the health probes. Over the cap: 429, nothing spent, retry later.
+SCORING_CONCURRENCY = int(os.environ.get("SCORING_CONCURRENCY", "2"))
+_scoring_slots = threading.BoundedSemaphore(max(1, SCORING_CONCURRENCY))
+
 
 def _scoring_identity(url):
     """Which posting a scoring call is for: its dedupe key. Deliberately
@@ -422,6 +429,8 @@ def _release_scoring_claim(_exc):
     if claim is not None:
         with _scoring_in_flight_lock:
             _scoring_in_flight.discard(claim)
+    if g.pop("scoring_slot", False):
+        _scoring_slots.release()
 
 
 def _key_conflict_response():
@@ -589,6 +598,11 @@ def score_job():
             return _key_conflict_response()
 
     if will_score:
+        if not _scoring_slots.acquire(blocking=False):
+            return jsonify({"error": "the job-store is busy scoring other postings; "
+                                     "try again in a minute",
+                            "busy": True, "scored": False}), 429
+        g.scoring_slot = True
         try:
             from anthropic_client import score_job as _score_job
             result = _score_job(
@@ -1106,9 +1120,10 @@ def rerank_all():
             gated=bool(job.get("gated")),
             company=job.get("company"),
         )
-        # Pinned to the snapshot's key: if cleanup removed the row and a new
-        # posting took its id meanwhile, leave the newcomer's rank alone.
-        db.update_rank_score(job["id"], rank, dedupe_key=job["dedupe_key"])
+        # Pinned to the snapshot's key and URL: if cleanup removed the row and
+        # a new posting took its id meanwhile, leave the newcomer's rank alone.
+        db.update_rank_score(job["id"], rank, dedupe_key=job["dedupe_key"],
+                             url=job["url"])
     return redirect(url_for("index"))
 
 

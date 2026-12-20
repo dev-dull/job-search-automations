@@ -41,6 +41,12 @@ Deliberately absent: re-scoring (`force`), adding or editing companies, the
 
 ### Adding postings: `submit_posting` (#98)
 
+> **Upgrading a deployment that already has the MCP server enabled?**
+> `submit_posting` is on by default (10 paid submissions a day). If the
+> clients holding the token should only triage, set
+> `MCP_MAX_SUBMISSIONS_PER_DAY=0` (Helm: `mcp.maxSubmissionsPerDay: 0`)
+> **before** upgrading.
+
 Takes `url`, `title`, `description` (the posting's full text) and optionally
 `company` and `posted_at` (the listing's date, which feeds the rank's age
 factor), and adds the posting to the board through the job-store's

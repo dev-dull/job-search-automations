@@ -66,6 +66,8 @@ The backend URL comes from `--backend` or the `JOB_STORE_URL` env var (default `
 
 ### `POST /jobs/score`
 
+At most `SCORING_CONCURRENCY` (default 2) scoring calls run at once, whoever sends them, so slow scoring can't take all of gunicorn's request threads from the inbox and its health probes. Over the cap: 429 with `"busy": true, "scored": false`, nothing spent.
+
 Every 409 says whether this request paid for a scoring call (`"scored": true|false`). Scores one posting at a time across every producer, keyed by dedupe key (so two postings sharing a truncated Ashby/Lever/Rippling key also wait on each other, at no cost): a POST for a posting that's being scored right now gets 409 with `"in_flight": true, "scored": false` (check `GET /jobs/score` shortly), instead of paying again. The job-store runs as one process, so this holds for the poller, plugin, overnight agent and MCP server alike.
 
 A request sent with `"strict": true` (the MCP server sends it) must be a recognised ATS posting (anything else gets 422, so a strict submitter can't choose what the cleanup sweep fetches) on the ATS's own URL: a page on another host that carries a posting id (`gh_jid`, `ashby_jid`) gets 422, so a submission can't occupy a real listing's key. Precomputed-score writes take the same per-posting claim as scoring.

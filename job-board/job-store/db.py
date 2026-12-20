@@ -372,7 +372,7 @@ def update_status(job_id, status):
         conn.execute("UPDATE jobs SET status = ? WHERE id = ?", (status, job_id))
 
 
-def update_rank_score(job_id, rank_score, status=None, dedupe_key=None):
+def update_rank_score(job_id, rank_score, status=None, dedupe_key=None, url=None):
     """Update rank (and optionally status). The status write only applies to
     rows still in the discovery pipeline (discovered/ranked): a re-score of a
     job the user already acted on must never demote `applied` back to `ranked`
@@ -383,7 +383,11 @@ def update_rank_score(job_id, rank_score, status=None, dedupe_key=None):
     a rank computed for a posting must not land on a different posting that
     took over its id after cleanup removed it. Returns the row's status after
     the write (truthy), or None if no row was updated."""
-    pin, pin_args = ("", []) if dedupe_key is None else (" AND dedupe_key = ?", [dedupe_key])
+    pin, pin_args = "", []
+    if dedupe_key is not None:
+        pin, pin_args = pin + " AND dedupe_key = ?", pin_args + [dedupe_key]
+    if url is not None:
+        pin, pin_args = pin + " AND url = ?", pin_args + [url]
     with cursor() as conn:
         if status is not None:
             cur = conn.execute(
@@ -634,7 +638,7 @@ def all_jobs_for_rerank():
     with cursor() as conn:
         return [dict(r) for r in conn.execute(
             "SELECT id, company, fit_score, desirability_score, gated, posted_at, "
-            "discovered_at, ats_platform, dedupe_key FROM jobs WHERE fit_score IS NOT NULL"
+            "discovered_at, ats_platform, dedupe_key, url FROM jobs WHERE fit_score IS NOT NULL"
         ).fetchall()]
 
 
