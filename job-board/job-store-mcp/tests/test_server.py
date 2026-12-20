@@ -318,6 +318,14 @@ class SubmitPostingTest(unittest.TestCase):
         self.assertIn("may still be scoring", str(err2))
         self.assertEqual(sum(c[0] == "submit" for c in self.client.calls), 1)
         self.assertEqual(audit[0]["submissions_left"], 1)  # the lost one still counts
+        # once it shows up as stored, the same posting is returned, not refused
+        FakeClient.seen_answer = {"seen": True, "id": 1, "scored": True, "row_url": None}
+        try:
+            result, err3, _ = self.submit()
+        finally:
+            FakeClient.seen_answer = {"seen": False, "row_url": None}
+        self.assertIsNone(err3)
+        self.assertTrue(result.structured_content["cached"])
 
     def test_a_cached_answer_from_the_post_is_refunded(self):
         self.build()

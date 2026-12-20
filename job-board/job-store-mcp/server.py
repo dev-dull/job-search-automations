@@ -328,13 +328,6 @@ def build_server(client: JobStoreClient, write_limit: SlidingWindow,
                     refuse("the job-store is too old for submissions from this server; "
                            "upgrade the job-store image first")
                 key = seen.get("dedupe_key") or url
-                now = time.monotonic()
-                for k in [k for k, until in in_doubt.items() if until <= now]:
-                    del in_doubt[k]
-                if key in in_doubt:
-                    refuse("an earlier submission of this posting went unanswered and may "
-                           "still be scoring; check is_seen in a few minutes instead of "
-                           "submitting it again")
                 if seen.get("ambiguous") or (seen.get("seen") and seen.get("id") is None):
                     refuse("the board holds a different posting under this URL's key (or "
                            "several); add this one by hand rather than risk merging it "
@@ -348,8 +341,19 @@ def build_server(client: JobStoreClient, write_limit: SlidingWindow,
                         # The id was reused between the two reads.
                         refuse("the board changed while this was being checked; try again")
                     record(True, cached=True, job_id=seen["id"])
+                    in_doubt.pop(key, None)   # it did get stored
                     return {"cached": True, "spent": False, **_row(job),
                             "submissions_left": left()}
+
+                # Checked after the free cache lookup, so a posting whose
+                # earlier submission did get stored is returned, not refused.
+                now = time.monotonic()
+                for k in [k for k, until in in_doubt.items() if until <= now]:
+                    del in_doubt[k]
+                if key in in_doubt:
+                    refuse("an earlier submission of this posting went unanswered and may "
+                           "still be scoring; check is_seen in a few minutes instead of "
+                           "submitting it again")
 
                 # A paid submission is a write too: it takes one hourly write
                 # slot (like dismiss/outcome/apply) and one daily submission

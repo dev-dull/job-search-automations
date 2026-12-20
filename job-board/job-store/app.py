@@ -642,7 +642,13 @@ def score_job():
     # update_rank_score only applies the status to discovered/ranked rows —
     # an applied/closed row keeps its workflow state on re-score (#51). Report
     # the row's actual status, which may therefore differ from new_status.
-    db.update_rank_score(job_id, rank, status=new_status)
+    # Pinned to this posting's key: if cleanup removed the row since the
+    # upsert and a different posting took its id, don't rank that one.
+    if not db.update_rank_score(job_id, rank, status=new_status,
+                                dedupe_key=compute_dedupe_key(url)):
+        return jsonify({"error": "the posting's row was removed while it was being "
+                                 "stored; submit it again",
+                        "scored": usage_meta is not None}), 409
     _row = db.get_job(job_id)
     actual_status = _row["status"] if _row else new_status
 

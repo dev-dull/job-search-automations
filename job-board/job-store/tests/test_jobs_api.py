@@ -304,13 +304,18 @@ class JobsApiTest(unittest.TestCase):
     def test_strict_submissions_need_a_recognised_ats(self):
         calls = self._fake_scorer()
         for url in ("https://acme.example/careers/platform-engineer",
-                    "http://10.0.0.1/admin", "http://localhost:5000/jobs"):
+                    "http://internal.example/admin", "http://localhost:5000/jobs"):
             resp = self.client.post("/jobs/score", json={
                 "url": url, "title": "T", "description": "x" * 300, "strict": True})
             self.assertEqual(resp.status_code, 422, url)
             self.assertIs(resp.get_json()["scored"], False)
         self.assertEqual(calls, [])
         self.assertEqual(self._jobs("?status=all"), [])
+
+    def test_rank_write_is_pinned_to_the_posting(self):
+        jid = _job(1)
+        self.assertFalse(db.update_rank_score(jid, 50.0, status="ranked", dedupe_key="gh:999"))
+        self.assertTrue(db.update_rank_score(jid, 50.0, status="ranked", dedupe_key="gh:1"))
 
     def test_upsert_looks_up_the_row_inside_its_write_transaction(self):
         # The row found must be the row written: the lookup runs after

@@ -24,6 +24,7 @@ import sys
 
 import db
 import ranking
+from urls import compute_dedupe_key
 from anthropic_client import score_job, read_preferences
 
 
@@ -89,7 +90,10 @@ def main(argv=None) -> int:
             fit, r["posted_at"], db.get_platform_stats(r["ats_platform"]),
             discovered_at=r["discovered_at"], desirability_score=des,
             gated=gated, company=r["company"])
-        db.update_rank_score(row_id, rank)
+        if not db.update_rank_score(row_id, rank, dedupe_key=compute_dedupe_key(r["url"])):
+            failed += 1
+            print(f"  ! id={r['id']} rank not written: its row was removed", file=sys.stderr)
+            continue
         done += 1
         print(f"  ~ id={r['id']} fit={fit} desirability={des} rank={rank}")
 

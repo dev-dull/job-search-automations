@@ -372,28 +372,35 @@ def update_status(job_id, status):
         conn.execute("UPDATE jobs SET status = ? WHERE id = ?", (status, job_id))
 
 
-def update_rank_score(job_id, rank_score, status=None):
+def update_rank_score(job_id, rank_score, status=None, dedupe_key=None):
     """Update rank (and optionally status). The status write only applies to
     rows still in the discovery pipeline (discovered/ranked): a re-score of a
     job the user already acted on must never demote `applied` back to `ranked`
     or resurrect a dismissed `closed` row (issue #51) — those transitions
-    belong to the apply/dismiss/outcome routes, not the scorer."""
+    belong to the apply/dismiss/outcome routes, not the scorer.
+
+    With `dedupe_key`, the write applies only if the row still has that key:
+    a rank computed for a posting must not land on a different posting that
+    took over its id after cleanup removed it. Returns True if a row was
+    updated."""
+    pin, pin_args = ("", []) if dedupe_key is None else (" AND dedupe_key = ?", [dedupe_key])
     with cursor() as conn:
         if status is not None:
-            conn.execute(
-                """
+            cur = conn.execute(
+                f"""
                 UPDATE jobs SET rank_score = ?,
                     status = CASE WHEN status IN ('discovered', 'ranked')
                                   THEN ? ELSE status END
-                WHERE id = ?
+                WHERE id = ?{pin}
                 """,
-                (rank_score, status, job_id),
+                (rank_score, status, job_id, *pin_args),
             )
         else:
-            conn.execute(
-                "UPDATE jobs SET rank_score = ? WHERE id = ?",
-                (rank_score, job_id),
+            cur = conn.execute(
+                f"UPDATE jobs SET rank_score = ? WHERE id = ?{pin}",
+                (rank_score, job_id, *pin_args),
             )
+        return cur.rowcount == 1
 
 
 def mark_applied(job_id, branch):
