@@ -1,0 +1,17 @@
+{{- if .Values.mcp.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "job-store.mcp.fullname" . }}
+  labels:
+    {{- include "job-store.mcp.labels" . | nindent 4 }}
+spec:
+  type: {{ .Values.mcp.service.type }}
+  ports:
+    - name: http
+      port: {{ .Values.mcp.service.port }}
+      targetPort: http
+      protocol: TCP
+  selector:
+    {{- include "job-store.mcp.selectorLabels" . | nindent 4 }}
+{{- end }}

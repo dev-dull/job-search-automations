@@ -144,6 +144,59 @@ poller:
       cpu: 500m
       memory: 256Mi
 
+# MCP server (#85): lets an MCP client (Claude Code, an agent) read and triage
+# the board. A separate Deployment calling the job-store's HTTP API; it holds
+# no data and no Anthropic key, and offers no scoring, company or admin tools.
+# Off by default. See job-board/job-store-mcp/README.md.
+mcp:
+  enabled: false
+  image:
+    repository: ghcr.io/dev-dull/job-store-mcp
+    tag: latest
+    pullPolicy: IfNotPresent
+  # Bearer token clients must send (`Authorization: Bearer <token>`), 32+
+  # characters, e.g. `openssl rand -hex 32`. Either set it here (the chart
+  # creates a Secret) or point existingSecret at a Secret with key `mcp-token`.
+  token: ""
+  existingSecret: ""
+  # The job-store's base URL. Empty: this release's job-store Service.
+  jobStoreUrl: ""
+  # Extra Host header values to accept (the Service names and the MCP ingress
+  # hosts are always allowed). An entry ending in `:*` matches any port.
+  allowedHosts: []
+  # Destructive writes (dismiss, outcome, mark-applied) allowed per hour.
+  # There is no undo endpoint, so this bounds what a looping agent can do.
+  maxWritesPerHour: 20
+  # After this many failed auth attempts in the window, every request gets
+  # 429 until the window rolls.
+  maxFailedAuth: 10
+  failedAuthWindowSec: 300
+  service:
+    type: ClusterIP
+    port: 8080
+  # Off by default. The job-store itself has NO authentication (#87): the MCP
+  # token protects only this server, so anyone who can reach the job-store
+  # Service directly bypasses it. Expose only on a trusted network.
+  # Clients must be able to send an Authorization header; claude.ai custom
+  # connectors can't yet (OAuth is #86).
+  ingress:
+    enabled: false
+    className: ""
+    annotations: {}
+    hosts:
+      - host: job-store-mcp.local
+        paths:
+          - path: /mcp
+            pathType: Prefix
+    tls: []
+  resources:
+    requests:
+      cpu: 25m
+      memory: 64Mi
+    limits:
+      cpu: 250m
+      memory: 256Mi
+
 # Generic pod passthroughs (e.g. to git-clone the resume in an initContainer, or
 # run a sidecar that keeps it fresh). All default empty.
 initContainers: []        # extra initContainers (list of container specs)

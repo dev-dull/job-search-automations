@@ -38,7 +38,7 @@ reviews:
         Never suggest automatically applying to jobs; these tools only produce
         postings, flags and reports for a human to act on.
 
-    - path: "job-board/**/*.py"
+    - path: "job-board/{job-store,overnight}/**/*.py"
       instructions: |
         Stdlib only (urllib, not requests); requirements.txt is deliberately
         tiny, so flag new third-party imports. Comments should explain *why*;
@@ -62,6 +62,17 @@ reviews:
         `force` in bulk, and flag any path that could re-score known postings.
         Gate failures must carry quoted evidence; ambiguity is not a failure.
         Schema migrations must not risk existing data.
+
+    - path: "job-board/job-store-mcp/**"
+      instructions: |
+        MCP server in front of the job-store (#85). Deliberately its own image
+        with third-party dependencies (the official MCP SDK and uvicorn), so
+        the job-store keeps its stdlib-only rule; don't flag SDK imports here.
+        It must be a client of the job-store HTTP API only (never the SQLite
+        file), offer no paid scoring, company-editing or admin tools, and
+        never apply to anything. Check that the bearer token is never logged
+        or accepted from the URL, that the write cap and audit log cover every
+        write tool, and that write tools pass expected_url to the job-store.
 
     - path: "job-board/overnight/**"
       instructions: |

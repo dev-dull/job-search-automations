@@ -34,6 +34,7 @@ separate charts/issues, added incrementally:
 | Secret (`ANTHROPIC_API_KEY`, resume) | #37 | done — see [Secrets](#secrets) |
 | Ingress + TLS | #38 | done — see [Ingress + TLS](#ingress--tls) (disabled by default) |
 | Poller CronJob | #39 | done — see [Scheduled poller](#scheduled-poller) (enabled by default) |
+| MCP server | #85 | see [MCP server](#mcp-server) (disabled by default) |
 
 ## Key values
 
@@ -247,6 +248,91 @@ poller:
 - `timesPerDay: N` runs N times/day evenly spaced on the hour (6 → every 4h, the
   default; 24 → hourly). For exact control of minutes/times, use `times` or
   `schedule`.
+
+## MCP server
+
+Disabled by default. `mcp.enabled: true` adds a separate Deployment, Service
+and Secret (and, optionally, an Ingress) running
+[job-store-mcp](../../job-store-mcp/README.md): an MCP server that lets a
+client like Claude Code read and triage the board. It calls the job-store's
+in-cluster Service, holds no data and no Anthropic key, and has no scoring,
+company or admin tools.
+
+```yaml
+mcp:
+  enabled: true
+  token: ""              # or existingSecret: my-mcp-secret (key: mcp-token)
+  ingress:
+    enabled: true
+    className: nginx
+    annotations:
+      cert-manager.io/cluster-issuer: letsencrypt-prod
+      nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    hosts:
+      - host: job-store-mcp.internal.example.com
+        paths:
+          - path: /mcp
+            pathType: Prefix
+    tls:
+      - secretName: job-store-mcp-tls
+        hosts:
+          - job-store-mcp.internal.example.com
+```
+
+**Serve it over HTTPS only.** Clients send the bearer token on every request,
+so plain HTTP exposes it to anyone on the path. Either configure `tls` as above
+(see [Ingress + TLS](#ingress--tls)) or terminate TLS in front of the ingress,
+and give clients an `https://` URL.
+
+```bash
+helm upgrade job-store ./helm -n job-board --reuse-values \
+  --set mcp.enabled=true --set mcp.token="$(openssl rand -hex 32)"
+```
+
+**Rotating the token.** With `mcp.token`, `helm upgrade` with the new value
+rolls the pod. With `mcp.existingSecret`, the chart can't see the Secret's
+contents, so after updating it restart the Deployment yourself, or the old
+token keeps working until the pod restarts. The Deployment is named
+`<release fullname>-mcp`; look it up rather than guess:
+
+```bash
+kubectl -n job-board get deploy -l app.kubernetes.io/component=mcp
+kubectl -n job-board rollout restart deployment/<name from above>
+kubectl -n job-board rollout status deployment/<name from above>
+```
+
+**`helm rollback` brings old tokens back.** A token set through `mcp.token` is
+stored in the release history, so rolling back to an earlier revision restores
+that revision's token, revoked or not. If you need revocation to survive
+rollbacks, keep the token in a Secret you manage (`mcp.existingSecret`), which
+`helm rollback` doesn't touch. That only holds for rollbacks to revisions that
+also used `existingSecret`: rolling back past the switch restores the old
+chart-managed Secret *and* a Deployment that reads it, so the revoked token
+works again. After switching, don't roll back past that revision; if you have
+to, set `mcp.existingSecret` again right away.
+
+| Key | Default | Notes |
+|---|---|---|
+| `mcp.enabled` | `false` | |
+| `mcp.image.repository` / `tag` | `ghcr.io/dev-dull/job-store-mcp` / `latest` | pin to a `{git-sha}` in production |
+| `mcp.token` | `""` | **required** when enabled without `existingSecret`; 32+ characters |
+| `mcp.existingSecret` | `""` | a Secret with key `mcp-token` |
+| `mcp.jobStoreUrl` | `""` | empty: this release's job-store Service |
+| `mcp.allowedHosts` | `[]` | extra accepted `Host` values; the Service names and MCP ingress hosts are always allowed |
+| `mcp.maxWritesPerHour` | `20` | cap on dismiss / outcome / mark-applied |
+| `mcp.maxFailedAuth` / `mcp.failedAuthWindowSec` | `10` / `300` | failed-attempt breaker |
+| `mcp.service.port` | `8080` | |
+| `mcp.ingress.*` | disabled | same shape as `ingress.*` |
+
+> ⚠️ The MCP token protects only the MCP server. **The job-store Service is
+> still unauthenticated** (#87): anything that can reach it directly bypasses
+> the MCP server. Keep both on a trusted network, as for the inbox.
+
+The MCP pods carry their own `app.kubernetes.io/name` (`<name>-mcp`), so the
+job-store Service never selects them; the chart refuses to render if a long
+name override would make the two collide. The Deployment runs one replica with
+the `Recreate` strategy, because its limits are kept in memory: two serving
+pods would mean two write budgets. A restart resets both limits.
 
 ## Firefox extension
 

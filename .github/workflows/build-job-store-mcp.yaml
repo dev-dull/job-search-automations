@@ -1,0 +1,67 @@
+name: Build job-store-mcp image
+
+# Tests, then builds and pushes the job-store MCP server image (#85) to GHCR.
+# Tests also run on pull requests; an image never ships from a red suite.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'job-board/job-store-mcp/**'
+      - '.github/workflows/build-job-store-mcp.yaml'
+  pull_request:
+    paths:
+      - 'job-board/job-store-mcp/**'
+      - '.github/workflows/build-job-store-mcp.yaml'
+  workflow_dispatch:
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/job-store-mcp
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: pip install -r requirements.txt
+        working-directory: job-board/job-store-mcp
+      - run: python -m unittest discover -s tests -v
+        working-directory: job-board/job-store-mcp
+
+  build:
+    needs: test
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v6
+      - uses: docker/setup-buildx-action@v3
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Derive tags
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=sha,prefix=,format=long
+            type=raw,value=latest
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: job-board/job-store-mcp
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
