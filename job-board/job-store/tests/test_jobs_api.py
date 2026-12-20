@@ -258,9 +258,13 @@ class JobsApiTest(unittest.TestCase):
         b = app_module._scoring_identity(
             "https://acme.example/careers/1234abcd-1111-2222-3333-444455556666?gh_jid=7")
         self.assertEqual(a, b)
-        l1 = app_module._scoring_identity(self.L1)
-        l2 = app_module._scoring_identity(self.L2)
-        self.assertNotEqual(l1, l2)   # truncated key, different postings
+        full = "https://jobs.ashbyhq.com/acme/12345678-90ab-cdef-1234-567890abcdef"
+        partial = "https://acme.example/careers?ashby_jid=12345678"
+        self.assertEqual(app_module._scoring_identity(full),
+                         app_module._scoring_identity(partial))
+        # coarse on purpose: postings sharing a truncated key share a claim
+        self.assertEqual(app_module._scoring_identity(self.L1),
+                         app_module._scoring_identity(self.L2))
 
     def test_409s_say_whether_this_request_paid(self):
         self._lever(self.L1)

@@ -398,14 +398,12 @@ _scoring_in_flight_lock = threading.Lock()
 
 
 def _scoring_identity(url):
-    """Which posting a scoring call is for: its dedupe key, plus the posting
-    UUID only where the key is truncated (Ashby/Lever/Rippling), so every URL
-    form of one posting claims the same identity."""
-    from urls import TRUNCATED_UUID_KEYS, posting_uuid
-    key = compute_dedupe_key(url)
-    if key.startswith(TRUNCATED_UUID_KEYS):
-        return f"{key}|{posting_uuid(url) or ''}"
-    return key
+    """Which posting a scoring call is for: its dedupe key. Deliberately
+    coarse: for Ashby/Lever/Rippling's truncated keys, two different postings
+    can share one and would then wait on each other (409, nothing spent),
+    but every URL form of one posting, including partial identifiers such as
+    an 8-character ashby_jid, always claims the same thing."""
+    return compute_dedupe_key(url)
 
 
 def _claim_scoring(identity):
