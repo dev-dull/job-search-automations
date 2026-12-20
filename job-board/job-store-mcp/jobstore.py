@@ -36,9 +36,11 @@ USER_AGENT = "job-store-mcp/0.1"
 class JobStoreError(Exception):
     """The job-store answered with an error, or couldn't be reached."""
 
-    def __init__(self, message: str, status: int | None = None):
+    def __init__(self, message: str, status: int | None = None,
+                 payload: dict | None = None):
         super().__init__(message)
         self.status = status
+        self.payload = payload or {}
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -94,7 +96,9 @@ class JobStoreClient:
                         f"job-store answered {err.code} (a redirect), not JSON; "
                         "it may predate the API this server needs",
                         status=err.code) from None
-                raise JobStoreError(_error_message(err), status=err.code) from None
+                payload = _error_payload(err)
+                raise JobStoreError(_error_message(err, payload), status=err.code,
+                                    payload=payload) from None
         except (urllib.error.URLError, TimeoutError, OSError,
                 http.client.HTTPException) as err:
             # HTTPException covers a response cut short (IncompleteRead) or
@@ -188,12 +192,15 @@ def _submit_payload(url, title, description, company, discovered_by):
     return payload
 
 
-def _error_message(err: urllib.error.HTTPError) -> str:
+def _error_payload(err: urllib.error.HTTPError) -> dict:
     try:
-        body = err.read(4096)
-        payload = json.loads(body)
-        if isinstance(payload, dict) and payload.get("error"):
-            return f"job-store {err.code}: {payload['error']}"
+        payload = json.loads(err.read(4096))
+        return payload if isinstance(payload, dict) else {}
     except Exception:  # noqa: BLE001 - a body we can't parse is still an error
-        pass
+        return {}
+
+
+def _error_message(err: urllib.error.HTTPError, payload: dict) -> str:
+    if payload.get("error"):
+        return f"job-store {err.code}: {payload['error']}"
     return f"job-store {err.code}"

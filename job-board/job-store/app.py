@@ -398,8 +398,14 @@ _scoring_in_flight_lock = threading.Lock()
 
 
 def _scoring_identity(url):
-    from urls import posting_uuid
-    return f"{compute_dedupe_key(url)}|{posting_uuid(url) or ''}"
+    """Which posting a scoring call is for: its dedupe key, plus the posting
+    UUID only where the key is truncated (Ashby/Lever/Rippling), so every URL
+    form of one posting claims the same identity."""
+    from urls import TRUNCATED_UUID_KEYS, posting_uuid
+    key = compute_dedupe_key(url)
+    if key.startswith(TRUNCATED_UUID_KEYS):
+        return f"{key}|{posting_uuid(url) or ''}"
+    return key
 
 
 def _claim_scoring(identity):
@@ -519,7 +525,8 @@ def score_job():
     # keys can collide), the upsert would refuse after the paid call.
     if db.key_conflict(url):
         return jsonify({"error": "this URL's dedupe key belongs to a different "
-                                 "posting already on the board; not scoring it"}), 409
+                                 "posting already on the board; not scoring it",
+                        "scored": False}), 409
 
     # Server-side scoring path: caller (e.g. the poller) didn't compute a
     # score, but did send a JD. Run it through Anthropic here. The plugin
@@ -536,7 +543,7 @@ def score_job():
         if not _claim_scoring(claim):
             return jsonify({"error": "this posting is being scored right now; "
                                      "check GET /jobs/score in a minute",
-                            "in_flight": True}), 409
+                            "in_flight": True, "scored": False}), 409
         g.scoring_claim = claim
         # Someone may have finished scoring it between the cache check above
         # and the claim: don't pay again.
@@ -586,7 +593,8 @@ def score_job():
         )
     except db.KeyConflict as err:
         # A different posting claimed the key while this one was being scored.
-        return jsonify({"error": str(err)}), 409
+        # `scored` says whether this request paid for a scoring call.
+        return jsonify({"error": str(err), "scored": usage_meta is not None}), 409
 
     rank = ranking.compute_rank_score(
         fit_score, posted_at,

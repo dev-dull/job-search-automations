@@ -252,6 +252,23 @@ class JobsApiTest(unittest.TestCase):
         self.assertTrue(again["cached"])         # and the next one is free
         self.assertEqual(len(calls), 1)
 
+    def test_every_url_form_of_a_posting_claims_the_same_identity(self):
+        import app as app_module
+        a = app_module._scoring_identity("https://boards.greenhouse.io/acme/jobs/7")
+        b = app_module._scoring_identity(
+            "https://acme.example/careers/1234abcd-1111-2222-3333-444455556666?gh_jid=7")
+        self.assertEqual(a, b)
+        l1 = app_module._scoring_identity(self.L1)
+        l2 = app_module._scoring_identity(self.L2)
+        self.assertNotEqual(l1, l2)   # truncated key, different postings
+
+    def test_409s_say_whether_this_request_paid(self):
+        self._lever(self.L1)
+        resp = self.client.post("/jobs/score", json={
+            "url": self.L2, "title": "T", "description": "x" * 300})
+        self.assertEqual(resp.status_code, 409)
+        self.assertIs(resp.get_json()["scored"], False)
+
     def test_scoring_claim_is_released_after_a_failure(self):
         self._fake_scorer(fail=True)
         body = {"url": "https://boards.greenhouse.io/acme/jobs/61", "title": "T",

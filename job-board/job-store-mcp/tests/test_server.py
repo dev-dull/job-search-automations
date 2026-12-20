@@ -328,11 +328,24 @@ class SubmitPostingTest(unittest.TestCase):
         self.build()
         def busy(**kw):
             raise JobStoreError("job-store 409: this posting is being scored right now",
-                                status=409)
+                                status=409, payload={"in_flight": True, "scored": False})
         self.client.submit = busy
         _, err, audit = self.submit()
         self.assertIn("being scored", str(err))
         self.assertEqual(audit[0]["submissions_left"], 2)
+
+    def test_a_409_after_scoring_keeps_its_slot(self):
+        self.build()
+        def late_conflict(**kw):
+            raise JobStoreError("job-store 409: shares dedupe key", status=409,
+                                payload={"scored": True})
+        self.client.submit = late_conflict
+        _, _, audit = self.submit()
+        self.assertEqual(audit[0]["submissions_left"], 1)
+        self.client.submit = lambda **kw: (_ for _ in ()).throw(
+            JobStoreError("job-store 409: ?", status=409))     # says nothing: keep it
+        _, _, audit = self.submit(url="https://boards.greenhouse.io/acme/jobs/78")
+        self.assertEqual(audit[0]["submissions_left"], 0)
 
     def test_url_host_and_lengths_are_checked(self):
         self.build()
