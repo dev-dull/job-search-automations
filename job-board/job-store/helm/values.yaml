@@ -145,8 +145,9 @@ poller:
       memory: 256Mi
 
 # MCP server (#85): lets an MCP client (Claude Code, an agent) read and triage
-# the board. A separate Deployment calling the job-store's HTTP API; it holds
-# no data and no Anthropic key, and offers no scoring, company or admin tools.
+# the board, and add postings for scoring (paid, capped below). A separate
+# Deployment calling the job-store's HTTP API; it holds no data and no
+# Anthropic key, and offers no company or admin tools.
 # Off by default. See job-board/job-store-mcp/README.md.
 mcp:
   enabled: false
@@ -167,6 +168,11 @@ mcp:
   # Destructive writes (dismiss, outcome, mark-applied) allowed per hour.
   # There is no undo endpoint, so this bounds what a looping agent can do.
   maxWritesPerHour: 20
+  # Paid submit_posting calls (each one is an Anthropic scoring call) per
+  # rolling 24 hours. -1 = uncapped, 0 = no submit_posting tool. On by
+  # default: when upgrading a deployment that already has MCP enabled, set
+  # this to 0 first if current token holders should only triage.
+  maxSubmissionsPerDay: 10
   # After this many failed auth attempts in the window, every request gets
   # 429 until the window rolls.
   maxFailedAuth: 10

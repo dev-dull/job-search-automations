@@ -22,16 +22,25 @@ WD_URL = ("https://acme.wd5.myworkdayjobs.com/jobs/job/Remote-US-CO/"
           "Senior-Software-Engineer--GCP_R-053100")
 
 
-def _http_error(code):
-    return urllib.error.HTTPError(url="x", code=code, msg="", hdrs=None, fp=None)
+def _http_error(code, body=b""):
+    import io
+    return urllib.error.HTTPError(url="x", code=code, msg="", hdrs=None, fp=io.BytesIO(body))
 
 
 class WorkdayPostingDeadTest(unittest.TestCase):
     def test_removed_posting_403_is_dead(self):
         # Workday answers 403 (errorCode S22) on the CXS detail endpoint for
         # removed reqs — the live evidence in #65.
-        with mock.patch.object(workday, "_http_json", side_effect=_http_error(403)):
+        with mock.patch.object(workday, "_http_json",
+                               side_effect=_http_error(403, b'{"errorCode": "S22"}')):
             self.assertIs(workday.posting_dead(WD_URL), True)
+
+    def test_other_403_is_undeterminable(self):
+        # The host refusing us isn't evidence the posting is gone: cleanup
+        # must keep the row (it may be a paid, still-live posting).
+        with mock.patch.object(workday, "_http_json",
+                               side_effect=_http_error(403, b"<html>blocked</html>")):
+            self.assertIsNone(workday.posting_dead(WD_URL))
 
     def test_404_is_dead(self):
         with mock.patch.object(workday, "_http_json", side_effect=_http_error(404)):

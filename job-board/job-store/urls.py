@@ -176,3 +176,98 @@ def compute_dedupe_key(url):
     # Fall through to canonical URL for non-Greenhouse/Ashby postings. Two
     # URLs that differ only in tracking params / trailing slash converge here.
     return canonicalize_url(url)
+
+
+# --- Posting identity under truncated keys ------------------------------------
+# Ashby, Lever and Rippling dedupe keys keep only the first 8 hex digits of the
+# posting UUID, so two different postings can share a key. These helpers tell
+# them apart where it matters (cache hits, which row a write lands on).
+
+TRUNCATED_UUID_KEYS = ("ashby:", "lever:", "rippling:")
+_POSTING_UUID = re.compile(rf"/({_UUID})(?:/|$)", re.I)
+
+
+def posting_uuid(url, key=None):
+    """The posting's own UUID, from the same place compute_dedupe_key reads
+    it: Ashby's `ashby_jid` (Ashby keys only), else a UUID path segment
+    (Ashby, Lever, Rippling). Never a UUID in some other query parameter,
+    such as a tracking id. None when there isn't one, or the URL won't
+    parse (pre-scored POSTs can store URLs urlparse rejects)."""
+    key = key if key is not None else compute_dedupe_key(url or "")
+    try:
+        u = urllib.parse.urlparse(url or "")
+        jid = (urllib.parse.parse_qs(u.query).get("ashby_jid") or [""])[0]
+    except ValueError:
+        return None
+    if (key or "").startswith("ashby:") and re.fullmatch(_UUID, jid, re.I):
+        return jid.lower()
+    m = _POSTING_UUID.search(u.path or "")
+    return m.group(1).lower() if m else None
+
+
+def same_posting(a, b, key):
+    """Whether URLs `a` and `b`, which share dedupe key `key`, name the same
+    posting. Only truncated-UUID keys can be shared by different postings:
+    for them, both URLs must carry the full posting UUID and it must match.
+    A partial identifier (e.g. an 8-character ashby_jid) is never assumed to
+    be the same posting; callers refuse rather than guess. Other keys
+    (gh:<id>, wd:..., ...) identify the posting in full. An exact URL match
+    is always the same posting."""
+    if a == b or not (key or "").startswith(TRUNCATED_UUID_KEYS):
+        return True
+    ua, ub = posting_uuid(a, key), posting_uuid(b, key)
+    return ua is not None and ua == ub
+
+
+# The ATS's own hosts, per dedupe-key platform. A URL on another host can
+# still produce a platform key (Greenhouse's gh_jid and Ashby's ashby_jid are
+# read from any host's query string), which is right for recognising a
+# posting someone browsed, but lets a submitter claim a real posting's key
+# with content from anywhere. Callers that want the listing itself to be the
+# source (strict submissions) check this.
+_ATS_HOSTS = {
+    "gh": ("boards.greenhouse.io", "job-boards.greenhouse.io",
+           "job-boards.eu.greenhouse.io", "boards-api.greenhouse.io"),
+    "ashby": ("jobs.ashbyhq.com",),
+    "lever": ("jobs.lever.co",),
+    "rippling": ("ats.rippling.com",),
+    "wd": (".myworkdayjobs.com",),
+    "icims": (".icims.com",),
+    "taleo": (".taleo.net",),
+    "linkedin": ("www.linkedin.com", "linkedin.com"),
+}
+
+
+# Dedupe-key prefix -> the ats_platform label the poller and ranking use.
+_KEY_PLATFORM = {"gh": "greenhouse", "ashby": "ashby", "lever": "lever",
+                 "rippling": "rippling", "wd": "workday", "icims": "icims",
+                 "taleo": "taleo", "linkedin": "linkedin"}
+
+
+def platform_for_key(key):
+    """The ATS a platform dedupe key belongs to, e.g. 'gh:7' -> 'greenhouse';
+    None for a plain-URL key."""
+    if not is_platform_key(key):
+        return None
+    return _KEY_PLATFORM.get(key.split(":", 1)[0])
+
+
+def is_platform_key(key):
+    """True if `key` is an ATS's dedupe key (gh:, ashby:, wd:, ...), not a
+    plain canonical URL."""
+    return (key or "").split(":", 1)[0] in _ATS_HOSTS and ":" in (key or "") \
+        and not (key or "").startswith(("http:", "https:"))
+
+
+def on_ats_host(url, key):
+    """True if `url` is on the ATS host its platform `key` belongs to, or the
+    key isn't a platform key at all (a plain URL identifies only itself)."""
+    platform = (key or "").split(":", 1)[0] if ":" in (key or "") else None
+    hosts = _ATS_HOSTS.get(platform)
+    if not hosts:
+        return True
+    try:
+        host = (urllib.parse.urlparse(url).hostname or "").lower()
+    except ValueError:
+        return False
+    return any(host == h or (h.startswith(".") and host.endswith(h)) for h in hosts)

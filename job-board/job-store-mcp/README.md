@@ -21,6 +21,7 @@ needs no Anthropic key, and never opens the SQLite file.
 | `dismiss_job` | write | close a posting |
 | `record_outcome` | write | referral / callback / ghosted / rejected / offer / notes; only the fields given change |
 | `mark_applied` | write | record that the user applied |
+| `submit_posting` | **paid** | add a posting by its ATS URL and get the board's own opinion of it; capped per day (see below) |
 
 The writes only record decisions the user made, and **none of them can be
 undone through the API**, so they're annotated destructive (and not
@@ -35,8 +36,107 @@ every write and refuses rather than lose those guarantees. While the MCP server
 is enabled, **don't roll the job-store back** below that release: a rollback
 that lands between the check and the write would get a full-replace write.
 
-Deliberately absent: paid scoring, adding or editing companies, the
+Deliberately absent: re-scoring (`force`), adding or editing companies, the
 `/admin/*` routes, and anything that applies to a job.
+
+### Adding postings: `submit_posting` (#98)
+
+> **Upgrading a deployment that already has the MCP server enabled?**
+> `submit_posting` is on by default (10 paid submissions a day). If the
+> clients holding the token should only triage, set
+> `MCP_MAX_SUBMISSIONS_PER_DAY=0` (Helm: `mcp.maxSubmissionsPerDay: 0`)
+> **before** upgrading.
+
+Takes one argument, the posting's `url` on its ATS. The job-store reads the
+listing from the ATS itself (title, company, full text and posted date), then
+scores and stores it through `POST /jobs/score`, and the tool returns the
+board's verdict: rank, fit and desirability scores, the explanations behind
+them, strengths and gaps, and any deal-breakers with quoted evidence.
+
+The client never supplies the posting's text. So what's stored is the real
+listing, and the board's verdict is an independent second opinion: an agent
+that found and judged a posting can compare its own view with the board's
+without the board having read the agent's summary.
+
+Each new posting makes **one paid scoring call**, so:
+
+- **It dedupes first.** If the board already holds a scored posting for that
+  URL (by its dedupe key), it returns that result with `spent: false` and costs
+  nothing. It never sends `force`, `fit_score` or `analysis`, so it can't
+  trigger a re-score or plant a score.
+- **It refuses ambiguous URLs.** If the URL's key belongs only to a *different*
+  posting, or to several, it refuses; add those by hand. The job-store enforces
+  the same rule itself: it picks a posting's row by exact URL, then by posting
+  identity, and refuses (409, before scoring) a URL whose key belongs only to a
+  different posting, so no producer can merge two postings into one row.
+- **It submits only ATS postings the job-store can read.** It asks the
+  job-store for strict handling: the URL must be a posting on Greenhouse,
+  Lever, Ashby, Workday, iCIMS or Rippling, on that ATS's own host. Other
+  URLs (a company's own careers page, LinkedIn, Taleo, job aggregators) are
+  refused (422); add those through the inbox plugin. The job-store makes one
+  request to the ATS per new submission (Ashby: one request for the
+  company's board, since it has no per-posting API). If the ATS says the
+  posting doesn't exist (404/410, Workday's "removed"), the answer is 422 with
+  `gone: true`; if it refuses, rate-limits, times out or returns a page
+  without posting data, the answer is 502 ("try later"). Either way nothing
+  is stored or scored. Stored URLs are fetched
+  later by the cleanup sweep, from the job-store's own network, so a token
+  holder mustn't be able to pick arbitrary destinations. A careers page that merely
+  carries a posting's id is refused (422), so a submission can't occupy a real
+  listing's key with other text and make the poller skip the real one.
+  Partial identifiers (e.g. an 8-character `ashby_jid`) are never treated as a
+  match for a stored posting.
+- **It needs a job-store from the same release or later.** It checks the
+  job-store's API level on every submission and refuses against an older one,
+  since those safeguards would be missing. Before turning submissions on,
+  confirm the job-store image is this release or later. Before rolling the
+  job-store back, set `MCP_MAX_SUBMISSIONS_PER_DAY=0` (or disable the MCP
+  server) and let in-flight submissions finish.
+- **Two different postings can't share a truncated key.** Ashby, Lever and
+  Rippling keys keep only 8 hex digits of the posting UUID. If one posting
+  holds a key, a different posting with the same prefix is refused, both here
+  and by the poller's seen-check, until the keys are widened (#100).
+- **It checks the URL first:** an http(s) URL with a real host, up to 2,048
+  characters. A listing with under 100 characters of text isn't scored (422).
+- **It runs one submission at a time.** Two submissions of the same posting
+  can't both pass the dedupe check and both pay. Scoring also holds one of the
+  job-store's four request threads while it waits, so running one at a time
+  leaves the others for the inbox and its health probes.
+- **It holds back a posting whose submission went unanswered.** The job-store
+  stores a posting only after the paid call returns, so after a timeout it may
+  still be scoring. That posting is refused for 15 minutes; check `is_seen`
+  rather than resubmit.
+- **It's capped.** `MCP_MAX_SUBMISSIONS_PER_DAY` (default **10**) limits paid
+  submissions per rolling 24 hours. `-1` is uncapped, and `0` removes the tool.
+  Each paid attempt also takes one slot of the hourly write cap
+  (`MCP_MAX_WRITES_PER_HOUR`, shared with dismiss/outcome/apply), so even an
+  uncapped daily setting is still rate-limited. Refusals and cache hits give
+  both slots back, including a cache hit the job-store reports in its answer
+  and any refusal the job-store explicitly marks `scored: false` (it refused
+  before scoring: someone else is scoring that posting, a different posting
+  holds the key, it isn't the ATS's own URL, it lacks the full posting id, the
+  posting is gone, the job-store is busy, or the ATS didn't answer). When the
+  job-store did ask the ATS (`fetched: true`), only the daily slot comes back:
+  the hourly write slot stays used, so failed fetches are bounded per hour
+  too.
+  A refusal marked `scored: true`, or one that doesn't say, still counts. A submission that reaches the job-store counts even
+  if scoring then fails or goes unanswered, because a failed scoring call can
+  still be billed. The cap lives in this process: it resets on restart
+  and doesn't cover the poller, plugin or overnight agent. A job-store-side
+  budget for every producer is the stronger guard and is still to come.
+- **It's audited.** Each attempt (paid, cached or refused) writes an
+  `event: submit` line with the URL and the remaining allowance.
+- Submitted postings are recorded as `discovered_by: mcp:<client name>`.
+- **Who holds the token matters more with this tool.** Scoring evaluates the
+  posting against your resume and preferences, and returns fresh explanations
+  and gate evidence. The token is board-owner access: give it to
+  your own client or agent, not to anyone else.
+- **Other producers and the "being scored" 409.** When two producers hit the
+  same posting at once, the second gets a 409 and moves on. If the first one's
+  scoring then fails, nothing is stored, so the poller picks the posting up on
+  its next run.
+- **Pause submissions while running `rescore.py`.** That script writes straight
+  to SQLite in its own process, outside the job-store's per-posting claim.
 
 ## Safety
 
@@ -71,6 +171,7 @@ bypasses it. Keep both on a trusted network.
 | `MCP_ALLOWED_HOSTS` | empty | comma list of accepted `Host` values (`name:*` matches any port); empty skips the Host check |
 | `MCP_ALLOWED_ORIGINS` | empty | browser origins allowed to call it; leave empty |
 | `MCP_MAX_WRITES_PER_HOUR` | `20` | |
+| `MCP_MAX_SUBMISSIONS_PER_DAY` | `10` | paid `submit_posting` calls per rolling 24 h; `-1` uncapped, `0` disables the tool |
 | `MCP_MAX_FAILED_AUTH` | `10` | |
 | `MCP_FAILED_AUTH_WINDOW_SEC` | `300` | |
 | `PORT` | `8080` | |

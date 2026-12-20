@@ -198,10 +198,16 @@ def process_one(row: dict, *, repo: Path, dry_run: bool, today: str) -> dict:
         # a future run. Keeps status as-is — caller can use the UI's "Mark
         # applied" button to transition state.
         db.update_status  # no-op; just a sanity import check
+        # Pinned to the row's URL: if cleanup removed it since the snapshot
+        # and a new posting took its id, don't attach this branch to that one.
         with db.cursor() as conn:
-            conn.execute("UPDATE jobs SET branch = ? WHERE id = ?",
-                         (name, row["id"]))
+            updated = conn.execute(
+                "UPDATE jobs SET branch = ? WHERE id = ? AND url = ?",
+                (name, row["id"], row["url"])).rowcount
         summary["action"] = "created"
+        if not updated:
+            summary["detail"] = ("pushed, but the row is gone from the board; branch "
+                                 "not recorded there")
     except subprocess.CalledProcessError as e:
         summary["action"] = "error"
         summary["detail"] = f"git op failed: {e.stderr or e}"

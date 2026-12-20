@@ -27,15 +27,20 @@ import urllib.parse
 import urllib.request
 
 DEFAULT_TIMEOUT_SEC = 30
+# A submission waits for the job-store's paid scoring call, which can take
+# well over the read timeout (the poller allows 120 s).
+SUBMIT_TIMEOUT_SEC = 180
 USER_AGENT = "job-store-mcp/0.1"
 
 
 class JobStoreError(Exception):
     """The job-store answered with an error, or couldn't be reached."""
 
-    def __init__(self, message: str, status: int | None = None):
+    def __init__(self, message: str, status: int | None = None,
+                 payload: dict | None = None):
         super().__init__(message)
         self.status = status
+        self.payload = payload or {}
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -64,7 +69,9 @@ class JobStoreClient:
     # -- plumbing --------------------------------------------------------------
 
     def _request(self, method: str, path: str, *, params: dict | None = None,
-                 form: dict | None = None):
+                 form: dict | None = None, json_body: dict | None = None,
+                 timeout: float | None = None,
+                 check_hint: str = "check with get_job before retrying"):
         url = self.base_url + path
         if params:
             clean = {k: v for k, v in params.items() if v is not None}
@@ -75,9 +82,12 @@ class JobStoreClient:
         if form is not None:
             data = urllib.parse.urlencode(form).encode()
             headers["Content-Type"] = "application/x-www-form-urlencoded"
+        elif json_body is not None:
+            data = json.dumps(json_body).encode()
+            headers["Content-Type"] = "application/json"
         req = urllib.request.Request(url, data=data, method=method, headers=headers)
         try:
-            with self._opener.open(req, timeout=self.timeout) as resp:
+            with self._opener.open(req, timeout=timeout or self.timeout) as resp:
                 body = resp.read()
         except urllib.error.HTTPError as err:
             with err:
@@ -86,7 +96,9 @@ class JobStoreClient:
                         f"job-store answered {err.code} (a redirect), not JSON; "
                         "it may predate the API this server needs",
                         status=err.code) from None
-                raise JobStoreError(_error_message(err), status=err.code) from None
+                payload = _error_payload(err)
+                raise JobStoreError(_error_message(err, payload), status=err.code,
+                                    payload=payload) from None
         except (urllib.error.URLError, TimeoutError, OSError,
                 http.client.HTTPException) as err:
             # HTTPException covers a response cut short (IncompleteRead) or
@@ -95,13 +107,12 @@ class JobStoreClient:
             if method == "POST":
                 raise JobStoreError(
                     f"no complete answer from the job-store ({type(err).__name__}); "
-                    "the write may or may not have happened: check with get_job "
-                    "before retrying") from None
+                    f"the write may or may not have happened: {check_hint}") from None
             raise JobStoreError(f"job-store unreachable: {err}") from None
         # A write answers with a JSON receipt ({"id", "status"}); anything
         # else means we can't tell whether it committed. Say so for POSTs.
-        uncertain = ("; the write may or may not have happened: check with "
-                     "get_job before retrying") if method == "POST" else ""
+        uncertain = ("; the write may or may not have happened: "
+                     + check_hint) if method == "POST" else ""
         if not body:
             if method == "POST":
                 raise JobStoreError("job-store sent an empty answer" + uncertain)
@@ -151,6 +162,15 @@ class JobStoreClient:
         return self._request("POST", f"/jobs/{int(job_id)}/outcome",
                              form={**fields, "expected_url": expected_url})
 
+    def submit(self, *, url: str, discovered_by: str):
+        """POST /jobs/score: the job-store reads the posting from its ATS,
+        stores and scores it (one paid call, unless it already holds a score
+        for this posting)."""
+        return self._request(
+            "POST", "/jobs/score", timeout=SUBMIT_TIMEOUT_SEC,
+            json_body=_submit_payload(url, discovered_by),
+            check_hint="check with is_seen before submitting it again")
+
     def mark_applied(self, job_id: int, expected_url: str, branch: str | None = None):
         self._require_write_api()
         form = {"expected_url": expected_url}
@@ -159,12 +179,27 @@ class JobStoreClient:
         return self._request("POST", f"/jobs/{int(job_id)}/apply", form=form)
 
 
-def _error_message(err: urllib.error.HTTPError) -> str:
+# -- submissions (paid) ------------------------------------------------------
+
+def _submit_payload(url, discovered_by):
+    """The only fields a submission sends: the URL and who found it. The
+    job-store reads the listing itself (strict), so the posting's text, the
+    score and the stored record never come from the client; and never
+    `force` (re-scoring a known posting is the main way to waste money).
+    strict also makes the job-store take the posting only from the ATS's own
+    URL, so a submission can't occupy a real listing's key."""
+    return {"url": url, "discovered_by": discovered_by, "strict": True}
+
+
+def _error_payload(err: urllib.error.HTTPError) -> dict:
     try:
-        body = err.read(4096)
-        payload = json.loads(body)
-        if isinstance(payload, dict) and payload.get("error"):
-            return f"job-store {err.code}: {payload['error']}"
+        payload = json.loads(err.read(4096))
+        return payload if isinstance(payload, dict) else {}
     except Exception:  # noqa: BLE001 - a body we can't parse is still an error
-        pass
+        return {}
+
+
+def _error_message(err: urllib.error.HTTPError, payload: dict) -> str:
+    if payload.get("error"):
+        return f"job-store {err.code}: {payload['error']}"
     return f"job-store {err.code}"

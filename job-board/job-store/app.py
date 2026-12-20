@@ -12,6 +12,8 @@ the ranked list at /.
 
 import json
 import re
+import threading
+import urllib.parse
 from datetime import datetime, date, timedelta, timezone
 
 import glob
@@ -19,13 +21,16 @@ import hashlib
 import os
 import zipfile
 
-from flask import (Flask, abort, jsonify, redirect, render_template, request,
+from flask import (Flask, abort, g, jsonify, redirect, render_template, request,
                    send_file, url_for)
 from werkzeug.middleware.proxy_fix import ProxyFix
 
+import adapters
 import db
 import ranking
-from urls import _UUID, canonicalize_url, compute_dedupe_key
+from urls import (TRUNCATED_UUID_KEYS, canonicalize_url, compute_dedupe_key, is_platform_key,
+                  on_ats_host, platform_for_key,
+                  posting_uuid, same_posting as _same_posting_uuid)
 
 
 app = Flask(__name__)
@@ -389,6 +394,142 @@ def index():
 # Routes — JSON ingest
 # ---------------------------------------------------------------------------
 
+# Postings being scored right now, by identity. The job-store runs as one
+# process (gunicorn -w 1, see the Dockerfile), so an in-memory set covers
+# every producer.
+_scoring_in_flight: set = set()
+_scoring_in_flight_lock = threading.Lock()
+
+# At most this many paid scoring calls at once, whoever sends them. gunicorn
+# runs 4 threads (Dockerfile); a scoring call holds one for as long as the
+# model takes, so without a cap a few slow calls could starve the inbox and
+# the health probes. Over the cap: 429, nothing spent, retry later.
+SCORING_CONCURRENCY = int(os.environ.get("SCORING_CONCURRENCY", "2"))
+_scoring_slots = threading.BoundedSemaphore(max(1, SCORING_CONCURRENCY))
+
+
+def _scoring_identity(url):
+    """Which posting a scoring call is for: its dedupe key. Deliberately
+    coarse: for Ashby/Lever/Rippling's truncated keys, two different postings
+    can share one and would then wait on each other (409, nothing spent),
+    but every URL form of one posting, including partial identifiers such as
+    an 8-character ashby_jid, always claims the same thing."""
+    return compute_dedupe_key(url)
+
+
+def _claim_scoring(identity):
+    with _scoring_in_flight_lock:
+        if identity in _scoring_in_flight:
+            return False
+        _scoring_in_flight.add(identity)
+        return True
+
+
+@app.teardown_request
+def _release_scoring_claim(_exc):
+    claim = g.pop("scoring_claim", None)
+    if claim is not None:
+        with _scoring_in_flight_lock:
+            _scoring_in_flight.discard(claim)
+    if g.pop("scoring_slot", False):
+        _scoring_slots.release()
+
+
+def _key_conflict_response():
+    return jsonify({"error": "this URL's dedupe key belongs to a different "
+                             "posting already on the board (or this URL only "
+                             "partly identifies it); not scoring it",
+                    "scored": False}), 409
+
+
+# What a strict submission may carry. Anything else (a description, a
+# precomputed score, `force`) is refused rather than ignored, so a client that
+# thinks its text is being used finds out.
+STRICT_FIELDS = frozenset({"url", "strict", "discovered_by"})
+MIN_SCORABLE_CHARS = 100
+
+
+# One ATS fetch at a time across the job-store, so strict submissions never
+# hit an ATS host in parallel (Workday's adapter also spaces its calls).
+_fetch_lock = threading.Lock()
+
+
+def _fetched_identity_matches(url, key, listing):
+    """Whether the posting the adapter fetched is the one the URL's dedupe key
+    names. They can differ when a URL carries two ids (a Greenhouse path id
+    and a different gh_jid; an Ashby path UUID and a different ashby_jid):
+    storing one posting's text under the other's key would answer later
+    lookups of the second with the first's score."""
+    fetched = listing.get("identity")
+    if fetched is None:
+        return True   # the adapter reads the same path the key comes from
+    if key.startswith(TRUNCATED_UUID_KEYS):
+        return posting_uuid(url, key) == fetched
+    return key == fetched
+
+
+def _fetch_listing(url):
+    """(listing, None) with the posting read from its ATS, or (None, response)
+    refusing the submission. Every refusal says scored: false and fetched:
+    true (the ATS was asked). Only 'gone' or 'not a posting URL' is final
+    (422); anything else is 502: the ATS didn't answer usefully this time, so
+    try later."""
+    def refuse(body, status):
+        return None, (jsonify({**body, "scored": False, "fetched": True}), status)
+    key = compute_dedupe_key(url)
+    try:
+        with _fetch_lock:
+            listing = adapters.fetch_posting(url, key)
+    except adapters.PostingGone as err:
+        return refuse({"error": f"the posting isn't listed any more: {err}", "gone": True}, 422)
+    except adapters.NotAPostingURL as err:
+        # Raised from the URL's shape, before any request: nothing was
+        # fetched, so the MCP server can give back its hourly slot too.
+        return None, (jsonify({"error": f"{err}; submit the posting's own page URL",
+                               "scored": False, "fetched": False}), 422)
+    except Exception as err:  # noqa: BLE001 - any fetch failure is "try later"
+        if hasattr(err, "close"):
+            err.close()   # an HTTPError holds the response's socket
+        app.logger.warning("listing fetch failed for %s: %s", url, err)
+        return refuse({"error": "couldn't read the listing from the ATS "
+                                f"({type(err).__name__}); try again later"}, 502)
+    if not _fetched_identity_matches(url, key, listing):
+        return refuse({"error": "this URL names two different postings (its path and "
+                                "a query parameter disagree); submit the posting's "
+                                "own page URL"}, 422)
+    if len(listing.get("description") or "") < MIN_SCORABLE_CHARS:
+        return refuse({"error": "the listing has too little text to score"}, 422)
+    return listing, None
+
+
+def _cached_score(url):
+    """The stored score for this posting as a POST /jobs/score answer, or
+    None if it isn't scored yet. Costs nothing."""
+    existing = db.get_job_by_url(url)
+    if existing and existing.get("fit_score") is not None:
+        cached_analysis = db.parse_analysis(existing.get("analysis_json"))
+        stats = db.get_platform_stats(existing.get("ats_platform"))
+        live_rank = ranking.compute_rank_score(
+            existing["fit_score"], existing.get("posted_at"), stats,
+            discovered_at=existing.get("discovered_at"),
+            desirability_score=existing.get("desirability_score"),
+            gated=bool(existing.get("gated")),
+            company=existing.get("company"),
+        )
+        return jsonify({
+            "id": existing["id"],
+            "rank_score": live_rank,
+            "status": existing.get("status"),
+            "fit_score": existing["fit_score"],
+            "company": existing.get("company"),
+            "title": existing.get("title"),
+            "scored_at": existing.get("discovered_at"),
+            "analysis": cached_analysis,
+            "cached": True,
+        }), 200
+    return None
+
+
 @app.route("/jobs/score", methods=["GET", "POST", "OPTIONS"])
 def score_job():
     if request.method == "OPTIONS":
@@ -439,8 +580,26 @@ def score_job():
         # URL converge to one row (no trailing-slash / tracking-param drift).
         url = canonicalize_url(url)
 
+    # Strict submissions (the MCP server sends strict=true) carry only the
+    # URL: the job-store reads the listing from the ATS itself, so what gets
+    # scored and stored is the real posting, never text the submitter wrote.
+    # That also keeps the board's score an independent opinion of the posting.
+    strict = bool(payload.get("strict"))
+    if strict:
+        extra = sorted(set(payload) - STRICT_FIELDS)
+        if extra:
+            return jsonify({"error": "a strict submission sends only the posting's URL "
+                                     "(the job-store reads the listing itself); "
+                                     f"unexpected fields: {', '.join(extra)}",
+                            "scored": False}), 422
+
     fit_score = payload.get("fit_score")
     analysis = payload.get("analysis")
+    title = payload.get("title")
+    # The platform drives per-ATS ranking stats. Producers that don't send it
+    # (the MCP server, the plugin) get the one their URL's key implies, so a
+    # posting they add first ranks like the poller's would have.
+    ats_platform = payload.get("ats_platform") or platform_for_key(compute_dedupe_key(url))
     posted_at = payload.get("posted_at")
     description = payload.get("description")
     company = payload.get("company")
@@ -453,43 +612,130 @@ def score_job():
     # for the canonical URL regardless of which surface discovered it first.
     # The Re-score button passes `force: true` to override.
     if fit_score is None and not force:
-        existing = db.get_job_by_url(url)
-        if existing and existing.get("fit_score") is not None:
-            cached_analysis = db.parse_analysis(existing.get("analysis_json"))
-            stats = db.get_platform_stats(existing.get("ats_platform"))
-            live_rank = ranking.compute_rank_score(
-                existing["fit_score"], existing.get("posted_at"), stats,
-                discovered_at=existing.get("discovered_at"),
-                desirability_score=existing.get("desirability_score"),
-                gated=bool(existing.get("gated")),
-                company=existing.get("company"),
-            )
-            return jsonify({
-                "id": existing["id"],
-                "rank_score": live_rank,
-                "status": existing.get("status"),
-                "fit_score": existing["fit_score"],
-                "company": existing.get("company"),
-                "title": existing.get("title"),
-                "scored_at": existing.get("discovered_at"),
-                "analysis": cached_analysis,
-                "cached": True,
-            }), 200
+        cached = _cached_score(url)
+        if cached:
+            return cached
 
-    # Server-side scoring path: caller (e.g. the poller) didn't compute a
-    # score, but did send a JD. Run it through Anthropic here. The plugin
-    # currently still scores client-side and sends fit_score+analysis, so it
-    # bypasses this branch — letting the migration to server-side scoring
-    # happen incrementally per SERVER_SIDE_SCORING.md.
+    # Strict submissions (the MCP server sends strict=true) must come from
+    # the listing itself: a URL on another host can carry a real posting's
+    # platform key (gh_jid / ashby_jid work on any host), and storing it
+    # would make the poller treat the real listing as already seen.
+    if strict:
+        key = compute_dedupe_key(url)
+        # The job-store fetches this URL and stores what comes back under the
+        # posting's identity: plain http would let anyone on the path supply
+        # the listing.
+        try:
+            parts = urllib.parse.urlsplit(url)
+            host = parts.hostname
+        except ValueError:
+            return jsonify({"error": "this URL doesn't parse", "scored": False}), 422
+        if parts.scheme != "https":
+            return jsonify({"error": "submit the posting's https:// URL",
+                            "scored": False}), 422
+        # A port, user info or upper-case host would give the same posting a
+        # second dedupe key (keys keep the netloc as written), so a stored
+        # posting would be scored again.
+        if not host or parts.netloc != host:
+            return jsonify({"error": "submit the posting's URL with a lower-case host "
+                                     "and no port or user name", "scored": False}), 422
+        # Only a recognised ATS posting: a plain URL would be stored and later
+        # fetched by the cleanup liveness sweep from this network, so a
+        # strict submitter mustn't be able to choose arbitrary destinations.
+        if not is_platform_key(key):
+            return jsonify({"error": "only postings on a recognised ATS (Greenhouse, "
+                                     "Lever, Ashby, Workday, iCIMS, Rippling, Taleo, "
+                                     "LinkedIn) can be submitted; add others through "
+                                     "the inbox plugin", "scored": False}), 422
+        if not on_ats_host(url, key):
+            return jsonify({"error": "submit the posting's own ATS URL (e.g. "
+                                     "boards.greenhouse.io/..., jobs.lever.co/...), not "
+                                     "a page that embeds it", "scored": False}), 422
+        # Ashby/Lever/Rippling keys keep only 8 hex digits: a strict
+        # submission must name the full posting UUID, or a partial URL would
+        # be stored and later block the full one.
+        if key.startswith(TRUNCATED_UUID_KEYS) and not posting_uuid(url, key):
+            return jsonify({"error": "this URL doesn't carry the posting's full id "
+                                     "(UUID); submit the posting's own page URL",
+                            "scored": False}), 422
+        # ...and the key must come from that full UUID, written in lower
+        # case. Keys keep the UUID's first stanza as written, so an upper-case
+        # variant, or a partial ashby_jid next to a full path UUID, would key
+        # the same posting differently and it would be paid for twice.
+        if key.startswith(TRUNCATED_UUID_KEYS):
+            full = posting_uuid(url, key)
+            if key != f"{key.split(':', 1)[0]}:{full.split('-')[0]}":
+                return jsonify({"error": "submit the posting's URL with its full id "
+                                         "(UUID) in lower case and no partial "
+                                         "ashby_jid", "scored": False}), 422
+        if not adapters.can_fetch(key):
+            return jsonify({"error": "the job-store can't read postings from this ATS "
+                                     "(Taleo, LinkedIn); add them through the inbox plugin",
+                            "scored": False}), 422
+
+    # Never pay to score a posting that can't be stored: if this URL's dedupe
+    # key belongs only to a different posting (truncated Ashby/Lever/Rippling
+    # keys can collide, and a partial identifier never counts as a match),
+    # the upsert would refuse after the paid call.
+    if db.key_conflict(url):
+        return _key_conflict_response()
+
+    # One score write per posting at a time, across every producer (poller,
+    # plugin, overnight agent, MCP), whether the score is computed here or
+    # sent precomputed: a second POST for a posting that's mid-write gets a
+    # 409 instead of paying again or overwriting. Released in
+    # _release_scoring_claim when the request ends, however it ends.
     usage_meta = None
-    if fit_score is None and description and len(description) >= 100:
+    # A strict submission will score whatever the listing says (checked for
+    # length once it's fetched, below).
+    will_score = fit_score is None and (strict or (description and len(description) >= 100))
+    if will_score or fit_score is not None:
+        claim = _scoring_identity(url)
+        if not _claim_scoring(claim):
+            return jsonify({"error": "this posting is being scored right now; "
+                                     "check GET /jobs/score in a minute",
+                            "in_flight": True, "scored": False}), 409
+        g.scoring_claim = claim
+        # Re-check now that we hold the claim: someone may have finished
+        # scoring it (don't pay again) or claimed its key with a different
+        # posting (don't pay for a row we can't store).
+        if will_score and not force:
+            cached = _cached_score(url)
+            if cached:
+                return cached
+        if db.key_conflict(url):
+            return _key_conflict_response()
+
+    if will_score:
+        # Taken before a strict submission's ATS fetch too, so fetches and
+        # scoring together never hold more request threads than the cap and
+        # the inbox stays responsive. Released in teardown however the
+        # request ends.
+        if not _scoring_slots.acquire(blocking=False):
+            return jsonify({"error": "the job-store is busy scoring other postings; "
+                                     "try again in a minute",
+                            "busy": True, "scored": False}), 429
+        g.scoring_slot = True
+
+    if strict:
+        # Under the claim, so two submissions of one posting can't both fetch
+        # it. One request to the ATS; nothing is stored if it fails.
+        listing, refusal = _fetch_listing(url)
+        if refusal:
+            return refusal
+        description = listing["description"]
+        title = listing["title"] or title
+        company = listing["company"]
+        posted_at = listing["posted_at"]
+
+    if will_score:
         try:
             from anthropic_client import score_job as _score_job
             result = _score_job(
                 description=description,
                 url=url,
-                title=payload.get("title"),
-                ats_platform=payload.get("ats_platform"),
+                title=title,
+                ats_platform=ats_platform,
             )
             analysis = result["fit"]
             fit_score = analysis.get("candidate_score")
@@ -509,23 +755,28 @@ def score_job():
     # see ranking.SOFT_GATE_PATTERN.
     gated = ranking.is_gated(analysis) if analysis else None
 
-    job_id = db.upsert_job(
-        url=url,
-        company=company,
-        title=payload.get("title"),
-        description=description,
-        ats_platform=payload.get("ats_platform"),
-        posted_at=posted_at,
-        discovered_by=payload.get("discovered_by", "plugin"),
-        fit_score=fit_score,
-        analysis_json=json.dumps(analysis) if analysis else None,
-        desirability_score=desirability_score,
-        gated=(1 if gated else 0) if gated is not None else None,
-    )
+    try:
+        job_id = db.upsert_job(
+            url=url,
+            company=company,
+            title=title,
+            description=description,
+            ats_platform=ats_platform,
+            posted_at=posted_at,
+            discovered_by=payload.get("discovered_by", "plugin"),
+            fit_score=fit_score,
+            analysis_json=json.dumps(analysis) if analysis else None,
+            desirability_score=desirability_score,
+            gated=(1 if gated else 0) if gated is not None else None,
+        )
+    except db.KeyConflict as err:
+        # A different posting claimed the key while this one was being scored.
+        # `scored` says whether this request paid for a scoring call.
+        return jsonify({"error": str(err), "scored": usage_meta is not None}), 409
 
     rank = ranking.compute_rank_score(
         fit_score, posted_at,
-        db.get_platform_stats(payload.get("ats_platform")),
+        db.get_platform_stats(ats_platform),
         discovered_at=datetime.utcnow().isoformat(),
         desirability_score=desirability_score,
         gated=bool(gated),
@@ -535,9 +786,18 @@ def score_job():
     # update_rank_score only applies the status to discovered/ranked rows —
     # an applied/closed row keeps its workflow state on re-score (#51). Report
     # the row's actual status, which may therefore differ from new_status.
-    db.update_rank_score(job_id, rank, status=new_status)
-    _row = db.get_job(job_id)
-    actual_status = _row["status"] if _row else new_status
+    # Pinned to this posting (key and, under truncated keys, the full UUID):
+    # if cleanup removed the row since the upsert and a different posting took
+    # its id, don't rank that one or report its id.
+    # The status in the answer is the one this write left on that row
+    # (RETURNING), not a later read that could see a different posting.
+    actual_status = db.update_rank_score(job_id, rank, status=new_status,
+                                         dedupe_key=compute_dedupe_key(url),
+                                         posting_url=url)
+    if actual_status is None:
+        return jsonify({"error": "the posting's row was removed while it was being "
+                                 "stored; submit it again",
+                        "scored": usage_meta is not None}), 409
 
     response_body = {
         "id": job_id,
@@ -545,6 +805,7 @@ def score_job():
         "status": actual_status,
         "fit_score": fit_score,
         "company": company,
+        "title": title,
         "analysis": analysis,
     }
     if usage_meta is not None:
@@ -672,8 +933,15 @@ def job_seen():
         "dedupe_key": key,
         "seen": bool(rows),
         "id": row["id"] if row else None,
+        # The matched row's stored URL: a caller that later fetches the row
+        # by id can confirm it's still this posting (ids can be reused).
+        "row_url": row["url"] if row else None,
         "status": row["status"] if row else None,
         "scored": bool(row and row.get("fit_score") is not None),
+        # API level, for clients that depend on this release's guarantees
+        # (2 = strict submissions that send only a URL and have the job-store
+        # read the listing itself, identity-checked writes, scoring claim).
+        "api": 2,
         "ambiguous": len(same) > 1,
         "candidates": [r["id"] for r in same] if len(same) > 1 else [],
     })
@@ -709,45 +977,11 @@ def _api_target(job_id):
 
 
 SQLITE_MAX_ID = 2**63 - 1
-_POSTING_UUID = re.compile(rf"/({_UUID})(?:/|$)", re.I)
 
 
 def _valid_id(job_id):
     """Flask's int converter accepts ids SQLite can't bind (OverflowError)."""
     return 0 < job_id <= SQLITE_MAX_ID
-
-
-def _posting_uuid(url):
-    """The posting's own UUID: Ashby's `ashby_jid`, else a UUID path segment
-    (Ashby, Lever, Rippling). Never a UUID in some other query parameter,
-    such as a tracking id. None when there isn't one, or the URL won't
-    parse (pre-scored POSTs can store URLs urlparse rejects)."""
-    from urllib.parse import parse_qs, urlparse
-    try:
-        u = urlparse(url or "")
-        jid = (parse_qs(u.query).get("ashby_jid") or [""])[0]
-    except ValueError:
-        return None
-    if re.fullmatch(_UUID, jid, re.I):
-        return jid.lower()
-    m = _POSTING_UUID.search(u.path or "")
-    return m.group(1).lower() if m else None
-
-
-# Providers whose dedupe key keeps only the first 8 hex digits of the posting
-# UUID (urls.compute_dedupe_key), so two postings can share a key.
-_TRUNCATED_UUID_KEYS = ("ashby:", "lever:", "rippling:")
-
-
-def _same_posting_uuid(a, b, key):
-    """For truncated-UUID keys, the posting UUIDs must match when both URLs
-    name one. Other keys (gh:<id>, wd:..., ...) already identify the posting
-    in full, and their URLs may carry unrelated UUIDs, so they aren't compared.
-    An exact match with the stored URL is always the same posting."""
-    if a == b or not (key or "").startswith(_TRUNCATED_UUID_KEYS):
-        return True
-    ua, ub = _posting_uuid(a), _posting_uuid(b)
-    return ua is None or ub is None or ua == ub
 
 
 def _apply_refusal(row):
@@ -886,6 +1120,7 @@ def is_url_dead(url):
     Network errors, timeouts, and other non-success statuses return False —
     we'd rather keep a live job around as 'maybe alive' than delete on noise."""
     import urllib.error
+    import urllib.parse
     import urllib.request
     if not url or url.startswith("manual-paste"):
         return False
@@ -897,19 +1132,38 @@ def is_url_dead(url):
         return _workday.posting_dead(url) is True
     if "jobs.ashbyhq.com" in url:
         return _ashby.posting_dead(url) is True
+    # Stored URLs can come from producers we don't fully control (a strict MCP
+    # submission is held to recognised ATS hosts, but nothing else is), and
+    # this probe runs from the job-store's own network. So only probe plain
+    # http(s) on the default port, and don't follow redirects: a 3xx means
+    # "something is there", which is all this needs to know.
+    try:
+        parsed = urllib.parse.urlparse(url)
+        port = parsed.port
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https") or not parsed.hostname or port not in (None, 80, 443):
+        return False
+
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None
+
+    opener = urllib.request.build_opener(_NoRedirect)
     headers = {"User-Agent": "Mozilla/5.0 (compatible; job-store-cleanup/0.1)"}
     # Try HEAD first; many servers reject HEAD (405) so fall back to GET.
     for method in ("HEAD", "GET"):
         try:
             req = urllib.request.Request(url, method=method, headers=headers)
-            with urllib.request.urlopen(req, timeout=LIVENESS_TIMEOUT):
+            with opener.open(req, timeout=LIVENESS_TIMEOUT):
                 return False
         except urllib.error.HTTPError as err:
+            err.close()
             if err.code in (404, 410):
                 return True
             if err.code == 405 and method == "HEAD":
                 continue
-            return False
+            return False   # includes an unfollowed 3xx: something answered
         except Exception:
             return False
     return False
@@ -996,7 +1250,10 @@ def rerank_all():
             gated=bool(job.get("gated")),
             company=job.get("company"),
         )
-        db.update_rank_score(job["id"], rank)
+        # Pinned to the snapshot's key and URL: if cleanup removed the row and
+        # a new posting took its id meanwhile, leave the newcomer's rank alone.
+        db.update_rank_score(job["id"], rank, dedupe_key=job["dedupe_key"],
+                             url=job["url"])
     return redirect(url_for("index"))
 
 

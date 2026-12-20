@@ -66,6 +66,14 @@ The backend URL comes from `--backend` or the `JOB_STORE_URL` env var (default `
 
 ### `POST /jobs/score`
 
+At most `SCORING_CONCURRENCY` (default 2) scoring calls run at once, whoever sends them, so slow scoring can't take all of gunicorn's request threads from the inbox and its health probes. Over the cap: 429 with `"busy": true, "scored": false`, nothing spent.
+
+Every 409 says whether this request paid for a scoring call (`"scored": true|false`). Scores one posting at a time across every producer, keyed by dedupe key (so two postings sharing a truncated Ashby/Lever/Rippling key also wait on each other, at no cost): a POST for a posting that's being scored right now gets 409 with `"in_flight": true, "scored": false` (check `GET /jobs/score` shortly), instead of paying again. The job-store runs as one process, so this holds for the poller, plugin, overnight agent and MCP server alike.
+
+A request sent with `"strict": true` (the MCP server sends it) carries only `url` (and optionally `discovered_by`); any other field, `description` and `force` included, gets 422. The job-store reads the listing from the ATS itself (`adapters/*.fetch_posting`: one request per submission) and scores that, so the stored text and the score never come from the submitter. The URL must be an `https://` posting on an ATS the job-store can read (Greenhouse, Lever, Ashby, Workday, iCIMS, Rippling), on that ATS's own host: anything else gets 422, so a strict submitter can't choose what the job-store fetches, and a page on another host that carries a posting id (`gh_jid`, `ashby_jid`) can't occupy a real listing's key. The fetch happens only once the request holds a scoring slot (so fetches count against `SCORING_CONCURRENCY`), and only one ATS fetch runs at a time. The posting the ATS returned must be the one the URL's dedupe key names (a URL whose path and `gh_jid`/`ashby_jid` disagree gets 422). A posting the ATS says doesn't exist (404/410, Workday's "removed", an Ashby board that lists other postings but not this one) gets 422 with `gone: true`; a fetch that fails any other way (refused, rate-limited, timed out, no posting data on the page) gets 502. Neither stores anything, and every strict refusal says `"scored": false` (plus `"fetched": true` once the ATS was asked). A posting the board already holds is answered from the cache without fetching. Precomputed-score writes take the same per-posting claim as scoring.
+
+Refuses (409, before any scoring) a URL whose dedupe key belongs only to a different posting, or that only partly identifies one (an 8-character `ashby_jid` is never assumed to be the stored posting): Ashby, Lever and Rippling keys keep only 8 hex digits of the posting UUID, so two postings can share one, and the new posting would otherwise be merged into the other's row.
+
 Called by the plugin (extract-and-post) and the poller (after filtering). Body:
 
 ```json
@@ -98,7 +106,7 @@ One job, decorated like a `GET /jobs` row, including its outcome fields.
 
 ### `GET /jobs/seen?url=<encoded>`
 
-Whether the board already holds this posting, matched by dedupe key (computed server-side, so URL variants and tracking params still match). Returns `{url, dedupe_key, seen, id, status, scored, ambiguous, candidates}`. When several rows share the key, `id` is the exact posting (same stored URL, else the same posting UUID); if that still leaves more than one, `ambiguous` is true and `candidates` lists them. `seen` with `id: null` means the key is known but every row with it is a different posting. Never scores.
+Whether the board already holds this posting, matched by dedupe key (computed server-side, so URL variants and tracking params still match). Returns `{url, dedupe_key, seen, id, row_url, status, scored, ambiguous, candidates}` (`row_url` is the matched row's stored URL). When several rows share the key, `id` is the exact posting (same stored URL, else the same posting UUID); if that still leaves more than one, `ambiguous` is true and `candidates` lists them. `seen` with `id: null` means the key is known but every row with it is a different posting. Never scores.
 
 ### `POST /jobs/<id>/{apply,dismiss,outcome}`
 
@@ -123,6 +131,8 @@ With `Accept: application/json`:
 Redeploying the newer version can't bring back what they deleted. If you must go back, restore a database backup taken before upgrading.
 
 ### `POST /admin/rerank` `POST /admin/cleanup`
+
+The `cleanup` liveness probe only fetches plain http(s) URLs on the default port and never follows redirects (a 3xx counts as alive), since it runs from the job-store's network against URLs producers supplied.
 
 `rerank` recomputes and persists `rank_score` for every row (mostly cosmetic since reads recompute live). `cleanup` deletes age-aged and dead-URL rows in `discovered`/`ranked` status that have no outcome data; threshold via the `cleanup_days_threshold` setting.
 

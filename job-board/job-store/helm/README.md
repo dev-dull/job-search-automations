@@ -254,8 +254,9 @@ poller:
 Disabled by default. `mcp.enabled: true` adds a separate Deployment, Service
 and Secret (and, optionally, an Ingress) running
 [job-store-mcp](../../job-store-mcp/README.md): an MCP server that lets a
-client like Claude Code read and triage the board. It calls the job-store's
-in-cluster Service, holds no data and no Anthropic key, and has no scoring,
+client like Claude Code read and triage the board, and add postings for
+scoring under a daily cap (`mcp.maxSubmissionsPerDay`). It calls the
+job-store's in-cluster Service, holds no data and no Anthropic key, and has no
 company or admin tools.
 
 ```yaml
@@ -320,6 +321,7 @@ to, set `mcp.existingSecret` again right away.
 | `mcp.jobStoreUrl` | `""` | empty: this release's job-store Service |
 | `mcp.allowedHosts` | `[]` | extra accepted `Host` values; the Service names and MCP ingress hosts are always allowed |
 | `mcp.maxWritesPerHour` | `20` | cap on dismiss / outcome / mark-applied |
+| `mcp.maxSubmissionsPerDay` | `10` | paid `submit_posting` calls per rolling 24 h; `-1` uncapped, `0` disables the tool |
 | `mcp.maxFailedAuth` / `mcp.failedAuthWindowSec` | `10` / `300` | failed-attempt breaker |
 | `mcp.service.port` | `8080` | |
 | `mcp.ingress.*` | disabled | same shape as `ingress.*` |

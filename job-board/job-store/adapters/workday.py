@@ -121,7 +121,10 @@ def posting_dead(public_url: str) -> bool | None:
     try:
         detail = _http_json(_detail_url(host, site, ext), method="GET")
     except urllib.error.HTTPError as e:
-        return True if e.code in (403, 404) else None
+        # Only Workday's own removal answers (404/410, or 403 with errorCode
+        # S22) mean dead; any other 403 is the host refusing us, and calling
+        # that dead would let cleanup delete a live, already-scored posting.
+        return True if _posting_removed(e) else None
     except Exception:
         return None
     if isinstance(detail, dict) and detail.get("jobPostingInfo"):
@@ -392,3 +395,43 @@ def fetch_description(job: dict[str, Any]) -> str:
     _detail_failures[host] = 0
     info = detail.get("jobPostingInfo") or {}
     return _strip_html(info.get("jobDescription") or "")
+
+
+# ---------------------------------------------------------------------------
+# One posting by URL (strict submissions; see adapters/_posting.py).
+# ---------------------------------------------------------------------------
+
+def fetch_posting(url: str) -> dict[str, Any]:
+    """The posting at a public Workday URL, from the CXS detail endpoint: one
+    request, spaced from the last call to the same host. No retry and no
+    circuit breaker (those are per poller run; this runs in the long-lived
+    job-store): a refusal or rate limit is raised and the submitter can try
+    later. Raises PostingGone on 404 or Workday's 'removed' 403 (S22)."""
+    from ._posting import NotAPostingURL, PostingGone, posting
+
+    try:
+        host, site, ext = parse_public_url(url)
+    except ValueError as err:
+        raise NotAPostingURL(str(err)) from None
+    _space_out((urllib.parse.urlsplit(url).hostname or host).lower())
+    try:
+        detail = _http_json(_detail_url(host, site, ext), method="GET")
+    except Exception as err:
+        if _posting_removed(err):
+            raise PostingGone("Workday says this posting was removed") from None
+        raise
+    info = detail.get("jobPostingInfo") if isinstance(detail, dict) else None
+    if not isinstance(info, dict) or not info:
+        raise ValueError(f"unexpected detail response from {host}")
+    start = info.get("startDate")
+    posted_at = start[:10] if isinstance(start, str) and len(start) >= 10 and start[4] == "-" else None
+    # No company: Workday's hiringOrganization is the legal entity
+    # ("2100 Acme USA"), not the name people use; the scorer's
+    # job_company_name fills it in, as for Lever and Ashby.
+    return posting(
+        url=url,
+        title=info.get("title"),
+        description=_strip_html(info.get("jobDescription") or ""),
+        posted_at=posted_at,
+        location=info.get("location"),
+    )

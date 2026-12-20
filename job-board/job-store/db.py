@@ -215,9 +215,15 @@ def upsert_job(*, url, company, title, description, ats_platform, posted_at,
     dk = compute_dedupe_key(url)
     ats_platform = normalize_platform(ats_platform)
     with cursor() as conn:
-        existing = conn.execute(
-            "SELECT id FROM jobs WHERE dedupe_key = ? OR url = ?", (dk, url)
-        ).fetchone()
+        # Take the write lock before looking: the row found below must still
+        # be the row written to (cleanup could otherwise delete it in between
+        # and a new posting take its reusable id).
+        conn.execute("BEGIN IMMEDIATE")
+        existing = _match_row(conn, url, dk)
+        if existing is _CONFLICT:
+            raise KeyConflict(
+                f"{url} shares dedupe key {dk} with a different posting; not "
+                "merging it into that row")
         if existing:
             conn.execute(
                 """
@@ -268,17 +274,54 @@ def get_job(job_id):
         ).fetchone()
 
 
+class KeyConflict(Exception):
+    """The URL's dedupe key belongs only to a different posting."""
+
+
+_CONFLICT = object()
+
+
+def _match_row(conn, url, dk):
+    """The row for this posting, by identity rather than key alone:
+
+    1. a row with exactly this URL;
+    2. else a row with the same dedupe key that is the same posting
+       (urls.same_posting: for Ashby/Lever/Rippling's truncated keys the
+       posting UUIDs must match);
+    3. else None if no row has the key, or _CONFLICT if rows have the key
+       but every one of them is a different posting.
+
+    Ordered by id, so the result is stable. Same posting served from
+    different hosts (embed wrapper vs. Greenhouse-direct) still lands on one
+    row; two postings that merely share a truncated key never do."""
+    from urls import same_posting
+    row = conn.execute("SELECT * FROM jobs WHERE url = ? ORDER BY id LIMIT 1",
+                       (url,)).fetchone()
+    if row:
+        return row
+    rows = conn.execute("SELECT * FROM jobs WHERE dedupe_key = ? ORDER BY id",
+                        (dk,)).fetchall()
+    for r in rows:
+        if same_posting(url, r["url"], dk):
+            return r
+    return _CONFLICT if rows else None
+
+
+def key_conflict(url):
+    """True if `url`'s dedupe key is held only by different postings."""
+    from urls import compute_dedupe_key
+    with cursor() as conn:
+        return _match_row(conn, url, compute_dedupe_key(url)) is _CONFLICT
+
+
 def get_job_by_url(url):
-    """Lookup by dedupe key derived from `url`. Same posting served from
-    different hosts (embed wrapper vs. Greenhouse-direct) lands on the same
-    row. Falls back to URL match for rows that haven't been backfilled yet."""
+    """The row for this posting (see _match_row), or None, including when the
+    key belongs only to a different posting."""
     from urls import compute_dedupe_key
     dk = compute_dedupe_key(url)
     with cursor() as conn:
-        row = conn.execute(
-            "SELECT * FROM jobs WHERE dedupe_key = ? OR url = ?", (dk, url)
-        ).fetchone()
-        return dict(row) if row else None
+        row = _match_row(conn, url, dk)
+        return dict(row) if row and row is not _CONFLICT else None
 
 
 def list_jobs(*, statuses=None, order="rank_score DESC NULLS LAST",
@@ -329,28 +372,56 @@ def update_status(job_id, status):
         conn.execute("UPDATE jobs SET status = ? WHERE id = ?", (status, job_id))
 
 
-def update_rank_score(job_id, rank_score, status=None):
+def update_rank_score(job_id, rank_score, status=None, dedupe_key=None, url=None,
+                      posting_url=None):
     """Update rank (and optionally status). The status write only applies to
     rows still in the discovery pipeline (discovered/ranked): a re-score of a
     job the user already acted on must never demote `applied` back to `ranked`
     or resurrect a dismissed `closed` row (issue #51) — those transitions
-    belong to the apply/dismiss/outcome routes, not the scorer."""
+    belong to the apply/dismiss/outcome routes, not the scorer.
+
+    With `dedupe_key`, the write applies only if the row still has that key:
+    a rank computed for a posting must not land on a different posting that
+    took over its id after cleanup removed it. With `posting_url`, the row must
+    also still be that same posting (same key and, for truncated
+    Ashby/Lever/Rippling keys, the same full posting UUID), checked and
+    written in one transaction: a key match alone can't tell two postings
+    under a truncated key apart. Returns the row's status after the write
+    (truthy), or None if no row was updated."""
+    from urls import compute_dedupe_key, same_posting
+    pin, pin_args = "", []
+    if dedupe_key is not None:
+        pin, pin_args = pin + " AND dedupe_key = ?", pin_args + [dedupe_key]
+    if url is not None:
+        pin, pin_args = pin + " AND url = ?", pin_args + [url]
     with cursor() as conn:
+        if posting_url is not None:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT url, dedupe_key FROM jobs WHERE id = ?",
+                               (job_id,)).fetchone()
+            key = compute_dedupe_key(posting_url)
+            if (not row or row["dedupe_key"] != key
+                    or not same_posting(posting_url, row["url"], key)):
+                return None
+            pin, pin_args = pin + " AND url = ?", pin_args + [row["url"]]
         if status is not None:
-            conn.execute(
-                """
+            cur = conn.execute(
+                f"""
                 UPDATE jobs SET rank_score = ?,
                     status = CASE WHEN status IN ('discovered', 'ranked')
                                   THEN ? ELSE status END
-                WHERE id = ?
+                WHERE id = ?{pin}
+                RETURNING status
                 """,
-                (rank_score, status, job_id),
+                (rank_score, status, job_id, *pin_args),
             )
         else:
-            conn.execute(
-                "UPDATE jobs SET rank_score = ? WHERE id = ?",
-                (rank_score, job_id),
+            cur = conn.execute(
+                f"UPDATE jobs SET rank_score = ? WHERE id = ?{pin} RETURNING status",
+                (rank_score, job_id, *pin_args),
             )
+        row = cur.fetchone()
+        return row["status"] if row else None
 
 
 def mark_applied(job_id, branch):
@@ -582,7 +653,7 @@ def all_jobs_for_rerank():
     with cursor() as conn:
         return [dict(r) for r in conn.execute(
             "SELECT id, company, fit_score, desirability_score, gated, posted_at, "
-            "discovered_at, ats_platform FROM jobs WHERE fit_score IS NOT NULL"
+            "discovered_at, ats_platform, dedupe_key, url FROM jobs WHERE fit_score IS NOT NULL"
         ).fetchall()]
 
 

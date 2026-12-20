@@ -174,6 +174,498 @@ class JobsApiTest(unittest.TestCase):
         self.assertTrue(body["seen"])
         self.assertIsNone(body["id"])
 
+    # -- posting identity under truncated keys (#98) ------------------------
+
+    L1 = "https://jobs.lever.co/acme/1234abcd-1111-2222-3333-444455556666"
+    L2 = "https://jobs.lever.co/acme/1234abcd-9999-8888-7777-666655554444"
+
+    def _lever(self, url, **kw):
+        return db.upsert_job(url=url, company="Acme", title="Role", description="d" * 200,
+                             ats_platform="lever", posted_at=None, discovered_by="test",
+                             fit_score=70, analysis_json="{}", **kw)
+
+    def test_a_colliding_posting_is_never_merged_into_another_row(self):
+        first = self._lever(self.L1)
+        with self.assertRaises(db.KeyConflict):
+            self._lever(self.L2)
+        self.assertIsNone(db.get_job_by_url(self.L2))
+        self.assertEqual(db.get_job_by_url(self.L1)["id"], first)
+        # same posting through another URL form still merges
+        self.assertEqual(self._lever(self.L1 + "?lever-source=x"), first)
+
+    def test_score_post_refuses_a_key_conflict_before_scoring(self):
+        self._lever(self.L1)
+        resp = self.client.post("/jobs/score", json={
+            "url": self.L2, "title": "Other role", "description": "x" * 300,
+            "fit_score": 50, "analysis": {"candidate_score": 50}})
+        self.assertEqual(resp.status_code, 409)
+        self.assertIn("different posting", resp.get_json()["error"])
+        self.assertEqual(len(self._jobs("?status=all")), 1)
+
+    def test_exact_url_wins_among_rows_sharing_a_key(self):
+        first = self._lever(self.L1)
+        with db.cursor() as conn:  # a second retained row under the same key
+            second = conn.execute(
+                "INSERT INTO jobs (url, title, description, status, fit_score, dedupe_key) "
+                "VALUES (?, 'Role', 'd', 'applied', 60, ?)",
+                (self.L2, db.get_job(first)["dedupe_key"])).lastrowid
+        self.assertEqual(db.get_job_by_url(self.L2)["id"], second)
+        self.assertEqual(db.get_job_by_url(self.L1)["id"], first)
+        self.assertEqual(self._lever(self.L2), second)    # the update lands on L2's row
+
+    def _fake_scorer(self, delay=0.0, fail=False):
+        import types, time as _t
+        calls = []
+        def score_job(**kw):
+            calls.append(kw["url"])
+            self.scored_with = kw
+            _t.sleep(delay)
+            if fail:
+                raise RuntimeError("boom")
+            return {"fit": {"candidate_score": 77}, "usage": {}}
+        mod = types.ModuleType("anthropic_client")
+        mod.score_job = score_job
+        old = sys.modules.get("anthropic_client")
+        sys.modules["anthropic_client"] = mod
+        self.addCleanup(lambda: sys.modules.__setitem__("anthropic_client", old)
+                        if old else sys.modules.pop("anthropic_client", None))
+        return calls
+
+    def _fake_fetcher(self, listing=None, error=None):
+        """Stand in for the ATS: strict submissions read the listing through
+        adapters.fetch_posting. Returns the list of URLs fetched."""
+        import app as app_module
+        fetched = []
+        def fetch_posting(url, key):
+            fetched.append(url)
+            if error is not None:
+                raise error
+            out = {"url": url, "title": "Listed title", "company": "Acme",
+                   "posted_at": "2026-12-01", "location": "Remote",
+                   "description": "The listing's own text. " * 20}
+            out.update(listing or {})
+            return out
+        real = app_module.adapters.fetch_posting
+        app_module.adapters.fetch_posting = fetch_posting
+        self.addCleanup(setattr, app_module.adapters, "fetch_posting", real)
+        return fetched
+
+    def test_one_scoring_call_per_posting_at_a_time(self):
+        import threading
+        calls = self._fake_scorer(delay=0.3)
+        body = {"url": "https://boards.greenhouse.io/acme/jobs/60", "title": "T",
+                "description": "x" * 300}
+        import app as app_module
+        results = []
+        def post():
+            results.append(app_module.app.test_client().post("/jobs/score", json=body))
+        t1 = threading.Thread(target=post); t1.start()
+        import time as _t; _t.sleep(0.1)
+        post()                                   # while the first is still scoring
+        t1.join()
+        codes = sorted(r.status_code for r in results)
+        self.assertEqual(codes, [200, 409])
+        busy = [r for r in results if r.status_code == 409][0].get_json()
+        self.assertTrue(busy["in_flight"])
+        self.assertEqual(len(calls), 1)          # paid once
+        again = self.client.post("/jobs/score", json=body).get_json()
+        self.assertTrue(again["cached"])         # and the next one is free
+        self.assertEqual(len(calls), 1)
+
+    def test_every_url_form_of_a_posting_claims_the_same_identity(self):
+        import app as app_module
+        a = app_module._scoring_identity("https://boards.greenhouse.io/acme/jobs/7")
+        b = app_module._scoring_identity(
+            "https://acme.example/careers/1234abcd-1111-2222-3333-444455556666?gh_jid=7")
+        self.assertEqual(a, b)
+        full = "https://jobs.ashbyhq.com/acme/12345678-90ab-cdef-1234-567890abcdef"
+        partial = "https://acme.example/careers?ashby_jid=12345678"
+        self.assertEqual(app_module._scoring_identity(full),
+                         app_module._scoring_identity(partial))
+        # coarse on purpose: postings sharing a truncated key share a claim
+        self.assertEqual(app_module._scoring_identity(self.L1),
+                         app_module._scoring_identity(self.L2))
+
+    def test_409s_say_whether_this_request_paid(self):
+        self._lever(self.L1)
+        resp = self.client.post("/jobs/score", json={
+            "url": self.L2, "title": "T", "description": "x" * 300})
+        self.assertEqual(resp.status_code, 409)
+        self.assertIs(resp.get_json()["scored"], False)
+
+    def test_partial_identifier_never_matches_a_stored_posting(self):
+        full = "https://jobs.ashbyhq.com/acme/12345678-90ab-cdef-1234-567890abcdef"
+        db.upsert_job(url=full, company="Acme", title="Role", description="d" * 200,
+                      ats_platform="ashby", posted_at=None, discovered_by="test",
+                      fit_score=70, analysis_json="{}")
+        partial = "https://jobs.ashbyhq.com/acme?ashby_jid=12345678"
+        resp = self.client.post("/jobs/score", json={
+            "url": partial, "title": "T", "description": "x" * 300})
+        self.assertEqual(resp.status_code, 409)
+        self.assertIs(resp.get_json()["scored"], False)
+
+    def test_strict_submissions_need_the_ats_host(self):
+        self._fake_scorer()
+        fetched = self._fake_fetcher()
+        wrapper = "https://evil.example/careers?gh_jid=123"
+        resp = self.client.post("/jobs/score", json={"url": wrapper, "strict": True})
+        self.assertEqual(resp.status_code, 422)
+        self.assertEqual(fetched, [])   # refused before any request to anyone
+        self.assertFalse(self.client.get("/jobs/seen", query_string={"url": wrapper}).get_json()["seen"])
+        ok = self.client.post("/jobs/score", json={
+            "url": "https://boards.greenhouse.io/acme/jobs/123", "strict": True})
+        self.assertEqual(ok.status_code, 200)
+        # without strict (the plugin, the poller) wrappers still work as before
+        plain = self.client.post("/jobs/score", json={
+            "url": "https://acme.example/careers?gh_jid=124", "title": "T",
+            "description": "x" * 300})
+        self.assertEqual(plain.status_code, 200)
+
+    def test_strict_submissions_need_a_recognised_ats(self):
+        calls = self._fake_scorer()
+        fetched = self._fake_fetcher()
+        for url in ("https://acme.example/careers/platform-engineer",
+                    "http://internal.example/admin", "http://localhost:5000/jobs",
+                    # recognised, but the job-store can't read them itself
+                    "https://www.linkedin.com/jobs/view/4000000001",
+                    "https://acme.taleo.net/careersection/2/jobdetail.ftl?job=1&org=ACME&rid=77"):
+            resp = self.client.post("/jobs/score", json={"url": url, "strict": True})
+            self.assertEqual(resp.status_code, 422, url)
+            self.assertIs(resp.get_json()["scored"], False)
+        self.assertEqual(calls, [])
+        self.assertEqual(fetched, [])
+        self.assertEqual(self._jobs("?status=all"), [])
+
+    def test_rank_write_is_pinned_to_the_posting(self):
+        jid = _job(1)
+        self.assertIsNone(db.update_rank_score(jid, 50.0, status="ranked", dedupe_key="gh:999"))
+        self.assertEqual(db.update_rank_score(jid, 50.0, status="ranked", dedupe_key="gh:1"),
+                         "ranked")
+
+    def test_platform_comes_from_the_key_when_not_sent(self):
+        self._fake_scorer()
+        self._fake_fetcher()
+        resp = self.client.post("/jobs/score", json={
+            "url": "https://jobs.lever.co/acme/1234abcd-1111-2222-3333-444455556666",
+            "strict": True})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(db.get_job(resp.get_json()["id"])["ats_platform"], "lever")
+
+    def test_rerank_is_pinned_to_the_snapshot(self):
+        jid = _job(1)
+        rows = db.all_jobs_for_rerank()
+        self.assertEqual(rows[0]["dedupe_key"], "gh:1")
+        self.assertEqual(self.client.post("/admin/rerank").status_code, 302)
+
+    def test_identifier_source_follows_the_platform(self):
+        from urls import posting_uuid, same_posting
+        u_a = "1234abcd-1111-2222-3333-444455556666"
+        u_b = "1234abcd-9999-8888-7777-666655554444"
+        from urls import compute_dedupe_key
+        # The identity comes from where the key came from. Under a Lever key
+        # it's the path UUID, never an ashby_jid parameter...
+        lever = f"https://jobs.lever.co/acme/{u_a}?ashby_jid={u_b}"
+        self.assertEqual(posting_uuid(lever, "lever:1234abcd"), u_a)
+        self.assertFalse(same_posting(lever, f"https://jobs.lever.co/acme/{u_b}",
+                                      "lever:1234abcd"))
+        # ...and without an explicit key it follows compute_dedupe_key, which
+        # gives ashby_jid precedence on any host, so the two always agree.
+        self.assertTrue(compute_dedupe_key(lever).startswith("ashby:"))
+        self.assertEqual(posting_uuid(lever), u_b)
+        ashby = f"https://acme.example/careers?ashby_jid={u_a}"
+        self.assertEqual(posting_uuid(ashby), u_a)
+
+    def test_seen_reports_the_api_level(self):
+        body = self.client.get("/jobs/seen", query_string={"url": "https://boards.greenhouse.io/acme/jobs/1"}).get_json()
+        self.assertEqual(body["api"], 2)
+
+    def test_liveness_probe_stays_on_default_ports_and_never_redirects(self):
+        import app as app_module
+        from unittest import mock
+        # non-default ports and non-http schemes aren't probed at all
+        with mock.patch("urllib.request.OpenerDirector.open") as opened:
+            for url in ("https://acme.example:8443/jobs/1", "ftp://acme.example/j",
+                        "https://acme.example:99999/x"):
+                self.assertFalse(app_module.is_url_dead(url), url)
+            opened.assert_not_called()
+        # a redirect is not followed and counts as "something is there"
+        import urllib.error
+        def redirect(req, timeout=None):
+            raise urllib.error.HTTPError(req.full_url, 302, "Found",
+                                         {"Location": "http://internal.example/"}, None)
+        with mock.patch("urllib.request.OpenerDirector.open", side_effect=redirect) as opened:
+            self.assertFalse(app_module.is_url_dead("https://acme.example/jobs/1"))
+            self.assertEqual(opened.call_count, 1)
+
+    def test_upsert_looks_up_the_row_inside_its_write_transaction(self):
+        # The row found must be the row written: the lookup runs after
+        # BEGIN IMMEDIATE, so cleanup can't delete it (and a new posting
+        # take its id) between the two.
+        seen = []
+        real = db._match_row
+        def spy(conn, url, dk):
+            seen.append(conn.in_transaction)
+            return real(conn, url, dk)
+        db._match_row = spy
+        try:
+            _job(1)
+            _job(1)
+        finally:
+            db._match_row = real
+        self.assertEqual(seen, [True, True])
+
+    def test_strict_submissions_accept_the_eu_greenhouse_host(self):
+        self._fake_scorer()
+        self._fake_fetcher()
+        resp = self.client.post("/jobs/score", json={
+            "url": "https://job-boards.eu.greenhouse.io/acme/jobs/125", "strict": True})
+        self.assertEqual(resp.status_code, 200)
+
+    def test_strict_submissions_need_the_full_posting_id(self):
+        calls = self._fake_scorer()
+        self._fake_fetcher()
+        partial = "https://jobs.ashbyhq.com/acme?ashby_jid=12345678"
+        resp = self.client.post("/jobs/score", json={"url": partial, "strict": True})
+        self.assertEqual(resp.status_code, 422)
+        self.assertIs(resp.get_json()["scored"], False)
+        full = "https://jobs.ashbyhq.com/acme/12345678-90ab-cdef-1234-567890abcdef"
+        resp = self.client.post("/jobs/score", json={"url": full, "strict": True})
+        self.assertEqual(resp.status_code, 200)   # the partial one didn't block it
+        self.assertEqual(len(calls), 1)
+
+    def test_strict_keys_come_from_the_full_lower_case_uuid(self):
+        # A partial ashby_jid beside a full path UUID, or an upper-case UUID,
+        # would key the same posting differently and pay for it twice.
+        calls = self._fake_scorer()
+        self._fake_fetcher()
+        uuid = "abcdef12-90ab-cdef-1234-567890abcdef"
+        for bad in (f"https://jobs.ashbyhq.com/acme/{uuid}?ashby_jid=12345678",
+                    f"https://jobs.ashbyhq.com/acme/{uuid.upper()}",
+                    f"https://jobs.lever.co/acme/{uuid.upper()}"):
+            resp = self.client.post("/jobs/score", json={"url": bad, "strict": True})
+            self.assertEqual(resp.status_code, 422, bad)
+            self.assertIs(resp.get_json()["scored"], False)
+        resp = self.client.post("/jobs/score", json={
+            "url": f"https://jobs.ashbyhq.com/acme/{uuid}", "strict": True})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(len(calls), 1)
+
+    # --- strict submissions read the listing themselves -----------------
+
+    def test_strict_submission_scores_the_fetched_listing(self):
+        calls = self._fake_scorer()
+        fetched = self._fake_fetcher()
+        url = "https://boards.greenhouse.io/acme/jobs/700"
+        resp = self.client.post("/jobs/score", json={
+            "url": url, "strict": True, "discovered_by": "mcp:hermes"})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(fetched, [url])
+        self.assertEqual(calls, [url])
+        self.assertEqual(self.scored_with["title"], "Listed title")
+        self.assertTrue(self.scored_with["description"].startswith("The listing's own text."))
+        row = db.get_job(resp.get_json()["id"])
+        self.assertEqual((row["title"], row["company"], row["posted_at"], row["discovered_by"]),
+                         ("Listed title", "Acme", "2026-12-01", "mcp:hermes"))
+
+    def test_strict_submission_refuses_client_text(self):
+        calls = self._fake_scorer()
+        fetched = self._fake_fetcher()
+        url = "https://boards.greenhouse.io/acme/jobs/701"
+        for extra in ({"description": "x" * 300}, {"title": "T"}, {"fit_score": 90},
+                      {"analysis": {}}, {"force": True}, {"company": "C"}):
+            resp = self.client.post("/jobs/score", json={"url": url, "strict": True, **extra})
+            self.assertEqual(resp.status_code, 422, extra)
+            self.assertIs(resp.get_json()["scored"], False)
+        self.assertEqual((calls, fetched), ([], []))
+        self.assertEqual(self._jobs("?status=all"), [])
+
+    def test_strict_submission_of_a_gone_posting_stores_nothing(self):
+        import adapters
+        calls = self._fake_scorer()
+        self._fake_fetcher(error=adapters.PostingGone("no such posting"))
+        resp = self.client.post("/jobs/score", json={
+            "url": "https://boards.greenhouse.io/acme/jobs/702", "strict": True})
+        self.assertEqual(resp.status_code, 422)
+        body = resp.get_json()
+        self.assertIs(body["scored"], False)
+        self.assertIs(body["gone"], True)
+        self.assertEqual(calls, [])
+        self.assertEqual(self._jobs("?status=all"), [])
+
+    def test_strict_submission_fetch_failure_is_try_later(self):
+        import urllib.error
+        calls = self._fake_scorer()
+        url = "https://boards.greenhouse.io/acme/jobs/703"
+        for err in (urllib.error.HTTPError(url, 429, "Too Many Requests", {}, None),
+                    urllib.error.HTTPError(url, 403, "Forbidden", {}, None),
+                    TimeoutError("timed out"), ValueError("unexpected response")):
+            self._fake_fetcher(error=err)
+            resp = self.client.post("/jobs/score", json={"url": url, "strict": True})
+            self.assertEqual(resp.status_code, 502, err)
+            self.assertIs(resp.get_json()["scored"], False)
+            self.assertNotIn("gone", resp.get_json())
+        self.assertEqual(calls, [])
+        self.assertEqual(self._jobs("?status=all"), [])
+        # the claim was released: a later attempt can go through
+        self._fake_fetcher()
+        resp = self.client.post("/jobs/score", json={"url": url, "strict": True})
+        self.assertEqual(resp.status_code, 200)
+
+    def test_strict_submission_of_a_non_posting_url(self):
+        import adapters
+        self._fake_scorer()
+        self._fake_fetcher(error=adapters.NotAPostingURL("no board in this URL"))
+        resp = self.client.post("/jobs/score", json={
+            "url": "https://boards.greenhouse.io/embed/job_app?token=704", "strict": True})
+        self.assertEqual(resp.status_code, 422)
+        self.assertNotIn("gone", resp.get_json())
+
+    def test_strict_submission_of_a_near_empty_listing(self):
+        calls = self._fake_scorer()
+        self._fake_fetcher(listing={"description": "Apply now."})
+        resp = self.client.post("/jobs/score", json={
+            "url": "https://boards.greenhouse.io/acme/jobs/705", "strict": True})
+        self.assertEqual(resp.status_code, 422)
+        self.assertEqual(calls, [])
+        self.assertEqual(self._jobs("?status=all"), [])
+
+    def test_strict_submission_needs_https(self):
+        calls = self._fake_scorer()
+        fetched = self._fake_fetcher()
+        resp = self.client.post("/jobs/score", json={
+            "url": "http://boards.greenhouse.io/acme/jobs/707", "strict": True})
+        self.assertEqual(resp.status_code, 422)
+        self.assertEqual((calls, fetched), ([], []))
+
+    def test_strict_submission_url_shape_checks(self):
+        calls = self._fake_scorer()
+        fetched = self._fake_fetcher()
+        for url in ("https://[boards.greenhouse.io/acme/jobs/710",     # doesn't parse
+                    "https://boards.greenhouse.io:443/acme/jobs/710",  # port
+                    "https://u@boards.greenhouse.io/acme/jobs/710",    # user info
+                    "https://Careers-Acme.icims.com/jobs/710/x/job"):  # host case
+            resp = self.client.post("/jobs/score", json={"url": url, "strict": True})
+            self.assertEqual(resp.status_code, 422, url)
+            self.assertIs(resp.get_json()["scored"], False)
+        self.assertEqual((calls, fetched), ([], []))
+        ok = self.client.post("/jobs/score", json={
+            "url": "https://boards.greenhouse.io/acme/jobs/710", "strict": True})
+        self.assertEqual(ok.status_code, 200)
+
+    def test_a_url_shape_refusal_from_the_adapter_is_not_fetched(self):
+        import adapters
+        self._fake_scorer()
+        self._fake_fetcher(error=adapters.NotAPostingURL("no board"))
+        resp = self.client.post("/jobs/score", json={
+            "url": "https://boards.greenhouse.io/embed/job_app?token=711", "strict": True})
+        self.assertEqual(resp.status_code, 422)
+        self.assertIs(resp.get_json()["fetched"], False)
+
+    def test_late_rank_write_needs_the_same_posting(self):
+        # Two postings under one truncated key: a rank computed for one must
+        # not land on the other, even when it holds the same id and key.
+        a = "https://jobs.lever.co/acme/1234abcd-1111-2222-3333-444455556666"
+        b = "https://jobs.lever.co/acme/1234abcd-9999-8888-7777-666655554444"
+        jid = db.upsert_job(url=b, company="Acme", title="B", description="d" * 200,
+                            ats_platform="lever", posted_at=None, discovered_by="poller",
+                            fit_score=None, analysis_json=None)
+        self.assertIsNone(db.update_rank_score(jid, 50.0, status="ranked",
+                                               dedupe_key="lever:1234abcd", posting_url=a))
+        self.assertEqual(db.update_rank_score(jid, 50.0, status="ranked",
+                                              dedupe_key="lever:1234abcd", posting_url=b),
+                         "ranked")
+
+    def test_strict_submission_whose_ids_disagree_is_refused(self):
+        # path says posting 111, gh_jid (which the key uses) says 222
+        calls = self._fake_scorer()
+        self._fake_fetcher(listing={"identity": "gh:111"})
+        resp = self.client.post("/jobs/score", json={
+            "url": "https://boards.greenhouse.io/acme/jobs/111?gh_jid=222", "strict": True})
+        self.assertEqual(resp.status_code, 422)
+        self.assertIs(resp.get_json()["fetched"], True)
+        self.assertEqual(calls, [])
+        self.assertEqual(self._jobs("?status=all"), [])
+        # matching ids go through
+        self._fake_fetcher(listing={"identity": "gh:708"})
+        ok = self.client.post("/jobs/score", json={
+            "url": "https://boards.greenhouse.io/acme/jobs/708", "strict": True})
+        self.assertEqual(ok.status_code, 200)
+        self.assertEqual(ok.get_json()["title"], "Listed title")
+
+    def test_strict_fetch_waits_for_a_scoring_slot(self):
+        import app as app_module
+        self._fake_scorer()
+        fetched = self._fake_fetcher()
+        held = [app_module._scoring_slots.acquire(blocking=False)
+                for _ in range(app_module.SCORING_CONCURRENCY)]
+        try:
+            resp = self.client.post("/jobs/score", json={
+                "url": "https://boards.greenhouse.io/acme/jobs/709", "strict": True})
+        finally:
+            for ok in held:
+                if ok:
+                    app_module._scoring_slots.release()
+        self.assertEqual(resp.status_code, 429)
+        self.assertEqual(fetched, [])   # no ATS request while busy
+
+    def test_strict_submission_of_a_scored_posting_fetches_nothing(self):
+        calls = self._fake_scorer()
+        fetched = self._fake_fetcher()
+        url = "https://boards.greenhouse.io/acme/jobs/706"
+        db.upsert_job(url=url, company="Acme", title="T", description="d" * 200,
+                      ats_platform="greenhouse", posted_at=None, discovered_by="poller",
+                      fit_score=70, analysis_json="{}")
+        resp = self.client.post("/jobs/score", json={"url": url, "strict": True})
+        self.assertEqual(resp.status_code, 200)
+        self.assertIs(resp.get_json()["cached"], True)
+        self.assertEqual((calls, fetched), ([], []))
+
+    def test_precomputed_scores_take_the_claim_too(self):
+        import app as app_module
+        url = "https://boards.greenhouse.io/acme/jobs/62"
+        claim = app_module._scoring_identity(url)
+        self.assertTrue(app_module._claim_scoring(claim))   # someone is scoring it
+        try:
+            resp = self.client.post("/jobs/score", json={
+                "url": url, "title": "T", "fit_score": 55,
+                "analysis": {"candidate_score": 55}})
+        finally:
+            with app_module._scoring_in_flight_lock:
+                app_module._scoring_in_flight.discard(claim)
+        self.assertEqual(resp.status_code, 409)
+        self.assertTrue(resp.get_json()["in_flight"])
+
+    def test_scoring_concurrency_is_capped_in_the_job_store(self):
+        import app as app_module
+        calls = self._fake_scorer()
+        taken = [app_module._scoring_slots.acquire(blocking=False)
+                 for _ in range(app_module.SCORING_CONCURRENCY)]
+        try:
+            resp = self.client.post("/jobs/score", json={
+                "url": "https://boards.greenhouse.io/acme/jobs/63", "title": "T",
+                "description": "x" * 300})
+        finally:
+            for t in taken:
+                if t:
+                    app_module._scoring_slots.release()
+        self.assertEqual(resp.status_code, 429)
+        self.assertEqual((resp.get_json()["busy"], resp.get_json()["scored"]), (True, False))
+        self.assertEqual(calls, [])
+        # and the slot and claim are free again afterwards
+        ok = self.client.post("/jobs/score", json={
+            "url": "https://boards.greenhouse.io/acme/jobs/63", "title": "T",
+            "description": "x" * 300})
+        self.assertEqual(ok.status_code, 200)
+
+    def test_scoring_claim_is_released_after_a_failure(self):
+        self._fake_scorer(fail=True)
+        body = {"url": "https://boards.greenhouse.io/acme/jobs/61", "title": "T",
+                "description": "x" * 300}
+        self.assertEqual(self.client.post("/jobs/score", json=body).status_code, 502)
+        calls = self._fake_scorer()
+        self.assertEqual(self.client.post("/jobs/score", json=body).status_code, 200)
+        self.assertEqual(len(calls), 1)
+
     # -- write routes: JSON for API callers, redirect for the browser -------
 
     def test_dismiss_json_and_browser(self):

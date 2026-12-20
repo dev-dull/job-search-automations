@@ -47,7 +47,8 @@ reviews:
 
     - path: "job-board/job-store/adapters/**"
       instructions: |
-        Adapters are pure fetch functions (list_jobs / fetch_description): no
+        Adapters are pure fetch functions (list_jobs / fetch_description /
+        fetch_posting): no
         database access and no calls to the job-store backend. Flag imports of
         `db` or HTTP calls to the backend. Scraping must be polite to other
         people's ATSes: respect robots.txt, rate-limit per host, no per-host
@@ -69,8 +70,11 @@ reviews:
         with third-party dependencies (the official MCP SDK and uvicorn), so
         the job-store keeps its stdlib-only rule; don't flag SDK imports here.
         It must be a client of the job-store HTTP API only (never the SQLite
-        file), offer no paid scoring, company-editing or admin tools, and
-        never apply to anything. Check that the bearer token is never logged
+        file), offer no company-editing or admin tools, and never apply to
+        anything. Its one paid tool, submit_posting (#98), sends only the URL
+        (the job-store reads the listing itself), must dedupe via /jobs/seen
+        before spending, never send force/fit_score/analysis or posting text,
+        and stay under MCP_MAX_SUBMISSIONS_PER_DAY. Check that the bearer token is never logged
         or accepted from the URL, that the write cap and audit log cover every
         write tool, and that write tools pass expected_url to the job-store.
 

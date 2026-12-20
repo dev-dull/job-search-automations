@@ -68,6 +68,18 @@ def posting_dead(public_url: str) -> bool | None:
     return uuid not in listed
 
 
+def _location_text(job: dict[str, Any]) -> str:
+    """The primary location plus `secondaryLocations`, comma-joined, so a
+    multi-location posting like "US-Remote, Dublin, Bengaluru" matches a
+    US-only allowlist. Secondary locations come as plain strings on some
+    boards and as {"location": ..., "address": {...}} objects on others;
+    take the name from either rather than stringifying the object."""
+    parts = [job.get("location")]
+    for loc in job.get("secondaryLocations") or []:
+        parts.append(loc.get("location") if isinstance(loc, dict) else loc)
+    return ", ".join(str(p) for p in parts if p)
+
+
 def list_jobs(identifier: dict[str, Any]) -> list[dict[str, Any]]:
     """Return listed postings, newest-first by `publishedAt`."""
     org = (identifier or {}).get("org")
@@ -85,11 +97,7 @@ def list_jobs(identifier: dict[str, Any]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for job in raw:
         description = job.get("descriptionPlain") or _strip_html(job.get("descriptionHtml", ""))
-        # Ashby exposes `location` for the primary, plus `secondaryLocations`
-        # (list of strings). Join them so a multi-location posting like
-        # "US-Remote, Dublin, Bengaluru" matches a US-only allowlist.
-        parts = [job.get("location")] + (job.get("secondaryLocations") or [])
-        location = ", ".join([str(p) for p in parts if p])
+        location = _location_text(job)
         out.append({
             "url": job.get("jobUrl"),
             "title": job.get("title"),
@@ -103,3 +111,56 @@ def list_jobs(identifier: dict[str, Any]) -> list[dict[str, Any]]:
 def fetch_description(job: dict[str, Any]) -> str:
     """Ashby returns descriptions inline; no extra fetch needed."""
     return job.get("description") or ""
+
+
+# ---------------------------------------------------------------------------
+# One posting by URL (strict submissions; see adapters/_posting.py).
+# ---------------------------------------------------------------------------
+
+def fetch_posting(url: str) -> dict[str, Any]:
+    """The posting at jobs.ashbyhq.com/<org>/<uuid>. Ashby has no per-posting
+    API, so this reads the org's board (one request) and picks the posting by
+    its full UUID. Raises PostingGone when the board doesn't exist, or lists
+    other postings but not this one: the board API is the authority here (the
+    job page is a shell that returns 200 for anything, see posting_dead). An
+    empty board is an ordinary error."""
+    from ._posting import NotAPostingURL, PostingGone, gone_status, pace, posting
+
+    m = _POSTING_URL.search(url or "")
+    if not m:
+        raise NotAPostingURL("this Ashby URL doesn't name a posting "
+                         "(expected jobs.ashbyhq.com/<org>/<uuid>)")
+    org, uuid = m.group(1), m.group(2).lower()
+    api = API_URL.format(org=urllib.parse.quote(org, safe=""))
+    pace(api)
+    req = urllib.request.Request(api, headers={"User-Agent": "job-store/0.1"})
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT_SEC) as resp:
+            data = json.load(resp)
+    except Exception as err:
+        if gone_status(err):
+            raise PostingGone(f"Ashby has no job board {org!r}") from None
+        raise
+    jobs = data.get("jobs") if isinstance(data, dict) else None
+    if not isinstance(jobs, list):
+        raise ValueError("unexpected Ashby response")
+    for job in jobs:
+        if not isinstance(job, dict):
+            continue
+        ids = {str(job.get("id") or "").lower(),
+               (job.get("jobUrl") or "").lower().rstrip("/").rsplit("/", 1)[-1]}
+        if uuid in ids:
+            return posting(
+                url=url,
+                title=job.get("title"),
+                description=job.get("descriptionPlain") or _strip_html(job.get("descriptionHtml", "")),
+                posted_at=(job.get("publishedAt") or "")[:10] or None,
+                location=_location_text(job),
+                identity=uuid,
+            )
+    # A board that lists other postings but not this one is Ashby's own
+    # "removed" answer (posting_dead relies on the same). An empty board is
+    # not: it can be a glitch or an org mid-migration, so try later.
+    if not jobs:
+        raise ValueError(f"{org!r}'s Ashby board returned no postings")
+    raise PostingGone(f"{org!r}'s Ashby board doesn't list posting {uuid}")

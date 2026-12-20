@@ -93,6 +93,38 @@ class MiddlewareTest(unittest.TestCase):
 
 
 class SlidingWindowTest(unittest.TestCase):
+    def test_remaining(self):
+        clock = FakeClock()
+        w = guard.SlidingWindow(3, 60, clock=clock)
+        w.try_add()
+        self.assertEqual(w.remaining(), 2)
+        clock.now += 60
+        self.assertEqual(w.remaining(), 3)
+
+    def test_refund_gives_back_that_reservation_only(self):
+        clock = FakeClock()
+        w = guard.SlidingWindow(2, 60, clock=clock)
+        mine = w.reserve()                 # t=1000: a submission starts
+        clock.now += 30
+        w.reserve()                        # t=1030: a concurrent dismiss
+        self.assertIsNone(w.reserve())
+        w.refund(mine)                     # the submission turns out free
+        # The dismiss's slot (t=1030) is still held, so at t=1061 it's still
+        # in the window: had refund() dropped the newest event instead, the
+        # surviving t=1000 event would have aged out and let a third write in.
+        clock.now = 1061
+        self.assertEqual(w.remaining(), 1)
+        self.assertIsNotNone(w.reserve())
+        self.assertIsNone(w.reserve())
+
+    def test_refunding_an_aged_out_token_is_harmless(self):
+        clock = FakeClock()
+        w = guard.SlidingWindow(1, 60, clock=clock)
+        t = w.reserve()
+        clock.now += 61
+        w.refund(t)
+        self.assertEqual(w.remaining(), 1)
+
     def test_try_add_caps_and_recovers(self):
         clock = FakeClock()
         w = guard.SlidingWindow(2, 3600, clock=clock)
@@ -121,6 +153,16 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(s.max_writes_per_hour, 5)
         self.assertEqual(s.allowed_hosts, ("mcp.example:*", "job-store-mcp:8080"))
         self.assertEqual(s.allowed_origins, ())
+
+    def test_submission_cap_values(self):
+        base = {"MCP_TOKEN": TOKEN, "JOB_STORE_URL": "http://x"}
+        self.assertEqual(guard.Settings.from_env(base).max_submissions_per_day, 10)
+        for raw, want in (("-1", -1), ("0", 0), ("25", 25)):
+            s = guard.Settings.from_env({**base, "MCP_MAX_SUBMISSIONS_PER_DAY": raw})
+            self.assertEqual(s.max_submissions_per_day, want)
+        for raw in ("-2", "many"):
+            with self.assertRaises(SystemExit):
+                guard.Settings.from_env({**base, "MCP_MAX_SUBMISSIONS_PER_DAY": raw})
 
     def test_rejects_bad_numbers(self):
         for value in ("0", "-1", "lots"):

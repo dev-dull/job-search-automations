@@ -66,6 +66,8 @@ spec:
               value: {{ include "job-store.mcp.allowedHosts" . | quote }}
             - name: MCP_MAX_WRITES_PER_HOUR
               value: {{ .Values.mcp.maxWritesPerHour | quote }}
+            - name: MCP_MAX_SUBMISSIONS_PER_DAY
+              value: {{ .Values.mcp.maxSubmissionsPerDay | quote }}
             - name: MCP_MAX_FAILED_AUTH
               value: {{ .Values.mcp.maxFailedAuth | quote }}
             - name: MCP_FAILED_AUTH_WINDOW_SEC

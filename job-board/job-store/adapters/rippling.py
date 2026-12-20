@@ -153,3 +153,35 @@ def fetch_description(job: dict[str, Any]) -> str:
     if created and not job.get("posted_at"):
         job["posted_at"] = str(created)[:10]
     return flatten_description(post.get("description"))
+
+
+# ---------------------------------------------------------------------------
+# One posting by URL (strict submissions; see adapters/_posting.py).
+# ---------------------------------------------------------------------------
+
+def fetch_posting(url: str) -> dict[str, Any]:
+    """The posting at ats.rippling.com/<slug>/jobs/<uuid>, from the job page's
+    __NEXT_DATA__: one request. Raises PostingGone on a 404/410. A page
+    without posting data is an error, not proof the posting is gone (it can
+    be a bot check)."""
+    from ._posting import PostingGone, gone_status, pace, posting
+
+    pace(url)
+    try:
+        page = _http_get(url, accept="text/html")
+    except Exception as err:
+        if gone_status(err):
+            raise PostingGone("Rippling has no posting at this URL") from None
+        raise
+    post = job_post_from_page(page)
+    if not post:
+        raise ValueError("the Rippling page carried no posting data")
+    created = post.get("createdOn") or ""
+    return posting(
+        url=url,
+        title=post.get("name"),
+        description=flatten_description(post.get("description")),
+        company=post.get("companyName"),
+        posted_at=str(created)[:10] or None,
+        location=_location_text(post.get("workLocation")),
+    )

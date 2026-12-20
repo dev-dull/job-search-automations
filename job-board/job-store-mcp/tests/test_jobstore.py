@@ -61,6 +61,9 @@ class Stub(BaseHTTPRequestHandler):
             self._send(302, headers=[("Location", "/")])  # an older job-store
         elif self.path.endswith("/outcome"):
             self._send(200, {"id": 1, "status": "discovered"})
+        elif self.path == "/jobs/score":
+            Stub.submitted = (dict(self.headers), body)
+            self._send(200, {"id": 9, "status": "ranked", "fit_score": 70})
         elif self.path.endswith("/empty"):
             self._send(200)
         elif self.path.endswith("/badbytes"):
@@ -146,6 +149,14 @@ class JobStoreClientTest(unittest.TestCase):
             with self.assertRaises(JobStoreError, msg=path) as ctx:
                 self.client._request("POST", path, form={})
             self.assertIn("may or may not have happened", str(ctx.exception))
+
+    def test_submit_posts_json_to_score(self):
+        out = self.client.submit(url="https://x/jobs/1", discovered_by="mcp:test")
+        self.assertEqual(out["id"], 9)
+        headers, body = Stub.submitted
+        self.assertEqual(headers["Content-Type"], "application/json")
+        self.assertEqual(json.loads(body), {"url": "https://x/jobs/1",
+                                            "discovered_by": "mcp:test", "strict": True})
 
     def test_unscored_url_is_none_not_an_error(self):
         self.assertIsNone(self.client.get_score("https://example.com/x"))
