@@ -128,7 +128,10 @@ def build_server(client: JobStoreClient, write_limit: SlidingWindow) -> MCPServe
         gaps and the recorded outcome."""
         job = await call(client.get_job, job_id)
         detail = _row(job)
-        detail.update({k: job.get(k) for k in ("strengths", "gaps", *_OUTCOME_FIELDS)})
+        # branch and applied_at let a caller confirm a mark_applied whose
+        # answer was lost, before retrying.
+        detail.update({k: job.get(k) for k in ("strengths", "gaps", "branch",
+                                                "applied_at", *_OUTCOME_FIELDS)})
         return detail
 
     @mcp.tool(annotations=READ)
@@ -202,7 +205,9 @@ def build_server(client: JobStoreClient, write_limit: SlidingWindow) -> MCPServe
         branch: Annotated[str | None, Field(description="resume branch name; the board generates one if omitted")] = None,
     ) -> dict[str, Any]:
         """Record that the user applied to this posting. This only records an
-        application the user already made; it never applies to anything."""
+        application the user already made; it never applies to anything.
+        Only open postings can be marked; an already-applied one is refused
+        with its recorded branch and time."""
         return await write("mark_applied", {"job_id": job_id, "url": url, "branch": branch},
                            ctx, client.mark_applied, job_id, url, branch)
 

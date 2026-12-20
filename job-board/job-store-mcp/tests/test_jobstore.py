@@ -61,6 +61,13 @@ class Stub(BaseHTTPRequestHandler):
             self._send(302, headers=[("Location", "/")])  # an older job-store
         elif self.path.endswith("/outcome"):
             self._send(200, {"id": 1, "status": "discovered"})
+        elif self.path.endswith("/empty"):
+            self._send(200)
+        elif self.path.endswith("/badbytes"):
+            self.send_response(200)
+            self.send_header("Content-Length", "1")
+            self.end_headers()
+            self.wfile.write(b"\xff")
         elif self.path.endswith("/truncated"):
             self.send_response(200)
             self.send_header("Content-Length", "12")
@@ -133,6 +140,12 @@ class JobStoreClientTest(unittest.TestCase):
         with self.assertRaises(JobStoreError) as ctx:
             self.client._request("POST", "/jobs/1/truncated", form={})
         self.assertIn("may or may not have happened", str(ctx.exception))
+
+    def test_unusable_write_answers_say_the_write_may_have_happened(self):
+        for path in ("/jobs/1/empty", "/jobs/1/badbytes"):
+            with self.assertRaises(JobStoreError, msg=path) as ctx:
+                self.client._request("POST", path, form={})
+            self.assertIn("may or may not have happened", str(ctx.exception))
 
     def test_unscored_url_is_none_not_an_error(self):
         self.assertIsNone(self.client.get_score("https://example.com/x"))

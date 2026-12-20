@@ -305,7 +305,11 @@ kubectl -n job-board rollout status deployment/<name from above>
 stored in the release history, so rolling back to an earlier revision restores
 that revision's token, revoked or not. If you need revocation to survive
 rollbacks, keep the token in a Secret you manage (`mcp.existingSecret`), which
-`helm rollback` doesn't touch.
+`helm rollback` doesn't touch. That only holds for rollbacks to revisions that
+also used `existingSecret`: rolling back past the switch restores the old
+chart-managed Secret *and* a Deployment that reads it, so the revoked token
+works again. After switching, don't roll back past that revision; if you have
+to, set `mcp.existingSecret` again right away.
 
 | Key | Default | Notes |
 |---|---|---|

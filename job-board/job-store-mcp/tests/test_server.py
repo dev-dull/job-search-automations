@@ -32,7 +32,8 @@ class FakeClient:
         self.calls = []
         self.job = {"id": 1, "title": "Role", "status": "discovered", "referral": 1,
                     "callback": 0, "callback_at": None, "ghosted": 0, "rejected": 0,
-                    "offer": 0, "notes": "met at a meetup", "analysis_json": "{...}"}
+                    "offer": 0, "notes": "met at a meetup", "analysis_json": "{...}",
+                    "branch": "acme-20261219", "applied_at": "2026-12-19 10:00:00"}
 
     def list_jobs(self, **kw):
         self.calls.append(("list_jobs", kw))
@@ -163,6 +164,11 @@ class ServerTest(unittest.TestCase):
         record = json.loads(out.getvalue())
         self.assertFalse(record["ok"])
         self.assertIn("job not found", record["detail"])
+
+    def test_get_job_shows_application_branch_and_time(self):
+        result, _ = self.call("get_job", {"job_id": 1})
+        self.assertEqual(result.structured_content["branch"], "acme-20261219")
+        self.assertEqual(result.structured_content["applied_at"], "2026-12-19 10:00:00")
 
     def test_get_score_unscored(self):
         result, _ = self.call("get_score", {"url": "https://example.com/j"})

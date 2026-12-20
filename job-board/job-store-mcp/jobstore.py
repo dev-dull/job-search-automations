@@ -98,11 +98,19 @@ class JobStoreClient:
                     "the write may or may not have happened: check with get_job "
                     "before retrying") from None
             raise JobStoreError(f"job-store unreachable: {err}") from None
+        # A write answers with a JSON receipt ({"id", "status"}); anything
+        # else means we can't tell whether it committed. Say so for POSTs.
+        uncertain = ("; the write may or may not have happened: check with "
+                     "get_job before retrying") if method == "POST" else ""
+        if not body:
+            if method == "POST":
+                raise JobStoreError("job-store sent an empty answer" + uncertain)
+            return {}
         try:
-            return json.loads(body) if body else {}
-        except json.JSONDecodeError:
-            raise JobStoreError("job-store returned non-JSON; is JOB_STORE_URL "
-                                "pointing at the job-store?") from None
+            return json.loads(body)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            raise JobStoreError("job-store returned non-JSON (is JOB_STORE_URL "
+                                "pointing at the job-store?)" + uncertain) from None
 
     # -- reads -----------------------------------------------------------------
 
