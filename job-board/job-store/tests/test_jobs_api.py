@@ -820,6 +820,8 @@ class JobsApiTest(unittest.TestCase):
         with db.cursor() as conn:
             conn.execute("UPDATE jobs SET discovered_by = 'mcp:' WHERE id = ?", (jid,))
         page = self.client.get("/").get_data(as_text=True)
+        self.assertEqual(page.count("source-badge"), 1)
+        self.assertEqual(page.count("🔌"), 1)
         self.assertIn('title="Submitted over MCP"', page)
         self.assertIn('aria-label="Submitted over MCP"', page)
         self.assertNotIn("Submitted over MCP by", page)
