@@ -790,6 +790,17 @@ class JobsApiTest(unittest.TestCase):
         db.upsert_outcome(jid, callback=True, callback_at=None)  # an explicit clear still clears
         self.assertIsNone(self.client.get(f"/jobs/{jid}").get_json()["callback_at"])
 
+    def test_inbox_badges_mcp_and_poller_postings(self):
+        mcp, poller, plain = _job(1), _job(2), _job(3)
+        with db.cursor() as conn:
+            conn.execute("UPDATE jobs SET discovered_by = 'mcp:hermes' WHERE id = ?", (mcp,))
+            conn.execute("UPDATE jobs SET discovered_by = 'poller:greenhouse' WHERE id = ?",
+                         (poller,))
+        page = self.client.get("/").get_data(as_text=True)
+        self.assertEqual(page.count("🔌"), 1)
+        self.assertIn('title="Submitted over MCP by hermes"', page)
+        self.assertEqual(page.count("🤖"), 1)
+
     def test_stale_inbox_form_does_not_undo_an_api_rejection(self):
         jid = _job(1)
         self.client.post(f"/jobs/{jid}/apply", headers=JSON)

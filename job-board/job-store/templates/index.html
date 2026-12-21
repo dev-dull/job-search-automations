@@ -75,7 +75,9 @@
             <div class="fit" title="Desirability: how well this matches the kind of work you want">want {{ job.desirability_score|int }}</div>
           {% endif %}
           {% if job.discovered_by and job.discovered_by.startswith('poller:') %}
-            <div class="poller-badge" title="Auto-discovered by {{ job.discovered_by[7:] }} poller">🤖</div>
+            <div class="source-badge" title="Auto-discovered by {{ job.discovered_by[7:] }} poller">🤖</div>
+          {% elif job.discovered_by and job.discovered_by.startswith('mcp:') %}
+            <div class="source-badge" title="Submitted over MCP by {{ job.discovered_by[4:] }}">🔌</div>
           {% endif %}
         </div>
 
