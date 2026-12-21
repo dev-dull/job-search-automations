@@ -790,6 +790,42 @@ class JobsApiTest(unittest.TestCase):
         db.upsert_outcome(jid, callback=True, callback_at=None)  # an explicit clear still clears
         self.assertIsNone(self.client.get(f"/jobs/{jid}").get_json()["callback_at"])
 
+    def test_inbox_badges_mcp_and_poller_postings(self):
+        mcp, poller, plain = _job(1), _job(2), _job(3)
+        with db.cursor() as conn:
+            conn.execute("UPDATE jobs SET discovered_by = 'mcp:hermes' WHERE id = ?", (mcp,))
+            conn.execute("UPDATE jobs SET discovered_by = 'poller:greenhouse' WHERE id = ?",
+                         (poller,))
+        page = self.client.get("/").get_data(as_text=True)
+        rows = {}
+        for chunk in page.split("<article")[1:]:
+            for n in (1, 2, 3):
+                if f"Role {n}<" in chunk or f"Role {n}\n" in chunk:
+                    rows[n] = chunk
+        self.assertEqual(set(rows), {1, 2, 3})
+        self.assertEqual(rows[1].count("source-badge"), 1)
+        self.assertEqual(rows[1].count("🔌"), 1)
+        self.assertNotIn("🤖", rows[1])
+        self.assertIn('title="Submitted over MCP by hermes"', rows[1])
+        self.assertIn('aria-label="Submitted over MCP by hermes"', rows[1])
+        self.assertEqual(rows[2].count("source-badge"), 1)
+        self.assertEqual(rows[2].count("🤖"), 1)
+        self.assertNotIn("🔌", rows[2])
+        self.assertIn('title="Auto-discovered by greenhouse poller"', rows[2])
+        self.assertIn('aria-label="Auto-discovered by greenhouse poller"', rows[2])
+        self.assertNotIn("source-badge", rows[3])
+
+    def test_mcp_badge_without_a_client_name(self):
+        jid = _job(1)
+        with db.cursor() as conn:
+            conn.execute("UPDATE jobs SET discovered_by = 'mcp:' WHERE id = ?", (jid,))
+        page = self.client.get("/").get_data(as_text=True)
+        self.assertEqual(page.count("source-badge"), 1)
+        self.assertEqual(page.count("🔌"), 1)
+        self.assertIn('title="Submitted over MCP"', page)
+        self.assertIn('aria-label="Submitted over MCP"', page)
+        self.assertNotIn("Submitted over MCP by", page)
+
     def test_stale_inbox_form_does_not_undo_an_api_rejection(self):
         jid = _job(1)
         self.client.post(f"/jobs/{jid}/apply", headers=JSON)
