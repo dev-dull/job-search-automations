@@ -797,9 +797,19 @@ class JobsApiTest(unittest.TestCase):
             conn.execute("UPDATE jobs SET discovered_by = 'poller:greenhouse' WHERE id = ?",
                          (poller,))
         page = self.client.get("/").get_data(as_text=True)
-        self.assertEqual(page.count("🔌"), 1)
-        self.assertIn('title="Submitted over MCP by hermes"', page)
-        self.assertEqual(page.count("🤖"), 1)
+        rows = {}
+        for chunk in page.split("<article")[1:]:
+            for n in (1, 2, 3):
+                if f"Role {n}<" in chunk or f"Role {n}\n" in chunk:
+                    rows[n] = chunk
+        self.assertEqual(set(rows), {1, 2, 3})
+        self.assertIn("🔌", rows[1])
+        self.assertNotIn("🤖", rows[1])
+        self.assertIn('aria-label="Submitted over MCP by hermes"', rows[1])
+        self.assertIn("🤖", rows[2])
+        self.assertNotIn("🔌", rows[2])
+        self.assertIn('aria-label="Auto-discovered by greenhouse poller"', rows[2])
+        self.assertNotIn("source-badge", rows[3])
 
     def test_stale_inbox_form_does_not_undo_an_api_rejection(self):
         jid = _job(1)
