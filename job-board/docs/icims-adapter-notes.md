@@ -1,24 +1,24 @@
 # iCIMS adapter: investigation notes
 
 **Date**: 2026-06-04
-**Status**: Implemented for classic-iframe tenants (`job-store/adapters/icims.py`, issue #29, 2026-07-19): listing via `jobs/search?ss=1&in_iframe=1&pr=N`, detail via the job page's `?in_iframe=1` ld+json, and per-tenant crawlability verified at create time — which resolves the per-tenant-variance objection below. Bot-guarded tenants (like the Rivian case that prompted this doc) still correctly fail at create. iCIMS postings can also be submitted URL-only (`icims.fetch_posting`). `probe_embedded_ats()` still has no iCIMS wrapper probe (step 5 below). The "Current decision" and "Related files" sections are the pre-implementation state. Kept for the recon rationale.
+**Status**: Implemented for classic-iframe tenants (`job-store/adapters/icims.py`, issue #29, 2026-07-19): listing via `jobs/search?ss=1&in_iframe=1&pr=N`, detail via the job page's `?in_iframe=1` ld+json, and per-tenant crawlability verified at create time — which resolves the per-tenant-variance objection below. Bot-guarded tenants (like the bot-guarded tenant that prompted this doc) still correctly fail at create. iCIMS postings can also be submitted URL-only (`icims.fetch_posting`). `probe_embedded_ats()` still has no iCIMS wrapper probe (step 5 below). The "Current decision" and "Related files" sections are the pre-implementation state. Kept for the recon rationale.
 
 ## Context
 
-The Rivian careers page (`https://careers.rivian.com/careers-home/jobs`) doesn't register on the plugin for watching via the poller. Investigation traced the page to iCIMS as the backing ATS.
+A company careers page (`https://careers.example.com/careers-home/jobs`) doesn't register on the plugin for watching via the poller. Investigation traced the page to iCIMS as the backing ATS.
 
 The plugin's `deriveCareersUrl()` in `firefox-plugin/lib.js` only recognizes hostnames for Greenhouse, Ashby, Lever, and Workday (the four ATSes with poller adapters). iCIMS pages render no watch bar, and the `/companies` create endpoint would reject the URL as unsupported.
 
-## What's behind Rivian's careers page
+## What's behind the example careers page
 
-- Customer-facing surface: `careers.rivian.com/careers-home/jobs`
-- Underlying iCIMS tenant: `careers-rivian.icims.com` (redirects to `us-careers-rivian.icims.com`)
+- Customer-facing surface: `careers.example.com/careers-home/jobs`
+- Underlying iCIMS tenant: `careers-example.icims.com` (redirects to `us-careers-example.icims.com`)
 - iCIMS subdomain pattern observed in many other tenants: `careers-<slug>.icims.com` or `<slug>.icims.com/jobs/search`
 
 Confirmed by:
 - iCIMS markers in the main HTML body (`icims.com/jobs/login`, "iCIMS System ID")
 - iCIMS-platform JS bundles loaded from `cdn02.icims.com`
-- A direct fetch of `https://careers-rivian.icims.com/jobs/search?ss=1` redirects to `us-careers-rivian.icims.com/jobs/search?ss=1`
+- A direct fetch of `https://careers-example.icims.com/jobs/search?ss=1` redirects to `us-careers-example.icims.com/jobs/search?ss=1`
 
 ## Why iCIMS is the hardest of the major ATSes to support
 
@@ -31,7 +31,7 @@ Confirmed by:
 | Multi-page pagination | No (single response) | No | No | Yes (per `MAX_PAGES`) | Yes |
 
 Three specific iCIMS blockers we observed:
-1. The plain-HTML fetch of `careers-rivian.icims.com/jobs/search?ss=1&in_iframe=1` returns 143 bytes (a redirect / bot-check shell). The actual job listings only materialize after iCIMS's platform JS runs in a browser.
+1. The plain-HTML fetch of `careers-example.icims.com/jobs/search?ss=1&in_iframe=1` returns 143 bytes (a redirect / bot-check shell). The actual job listings only materialize after iCIMS's platform JS runs in a browser.
 2. No documented public JSON endpoint for the job list. Some tenants leak data via guessable URLs but the pattern varies per customer and breaks when iCIMS updates their platform.
 3. Listings include JSON-LD `JobPosting` schema markup, but only after JS render (same blocker as above).
 
@@ -46,7 +46,7 @@ Three specific iCIMS blockers we observed:
 
 Defer until there's a real driver (e.g., a high-fit iCIMS-hosted role you want to track over time, or several iCIMS customers piling up in the inbox).
 
-Manual fallback that works today: bookmark `careers.rivian.com/careers-home/jobs`, visit periodically, score interesting roles via the plugin.
+Manual fallback that works today: bookmark `careers.example.com/careers-home/jobs`, visit periodically, score interesting roles via the plugin.
 
 ## What would reverse the decision
 
@@ -56,7 +56,7 @@ Manual fallback that works today: bookmark `careers.rivian.com/careers-home/jobs
 
 ## If we revisit, start by
 
-1. Trying the tenant-specific scrape (option 3) against `careers-rivian.icims.com` first. Inspect dev-tools network panel for the actual XHR that populates the listing.
+1. Trying the tenant-specific scrape (option 3) against `careers-example.icims.com` first. Inspect dev-tools network panel for the actual XHR that populates the listing.
 2. If that pattern holds across several tenants, write `job-store/adapters/icims.py` that accepts `{tenant: "<slug>"}` in the identifier dict.
 3. Update `deriveCareersUrl()` in `firefox-plugin/lib.js` to recognize `*.icims.com` and customer-domain wrappers (`careers.<company>.com/careers-home/jobs` is one pattern; not the only one).
 4. Update `detect_ats()` in `app.py` to detect iCIMS host patterns.

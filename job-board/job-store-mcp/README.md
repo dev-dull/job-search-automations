@@ -11,8 +11,6 @@ needs no Anthropic key, and never opens the SQLite file.
 
 ## Tools
 
-| Tool | Kind | What it does |
-|---|---|---|
 | Tool | Kind | Arguments | What it does |
 |---|---|---|---|
 | `search_inbox` | read | `status` (`open` default, `applied`, `closed`, `all`), `gated` (bool), `since` (`24h`, `7d`, ISO date), `limit` (1–200, default 25) | postings, best rank first |

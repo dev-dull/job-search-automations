@@ -42,7 +42,7 @@ Components that work together to discover, score, and triage job postings:
 
 Every producer (plugin, poller, overnight agent, MCP server) POSTs to `/jobs/score` without a `fit_score`. job-store calls Anthropic, persists the analysis, and returns the score; none of them ever sees the API key. The plugin, poller and overnight agent send the description they extracted; the MCP server sends only a URL and job-store fetches the listing from the ATS itself. The MCP server also reads the board (`GET /jobs`, `/jobs/seen`) and records triage decisions through job-store's JSON API, on the agent's behalf.
 
-Because scoring costs money, job-store guards it: a posting it has already scored comes back from cache for free, only one scoring call per posting runs at a time (a second request gets `409` with `in_flight: true`), and at most `SCORING_CONCURRENCY` calls run at once (more get `429`). Neither refusal is charged; retry later.
+Because scoring costs money, job-store guards it: a posting it has already scored comes back from cache for free (unless the request sets `force`, as the plugin's Re-score button does), only one scoring call per posting runs at a time (a second request gets `409` with `in_flight: true`), and at most `SCORING_CONCURRENCY` calls run at once (more get `429`). Neither refusal is charged; retry later.
 
 ## Configuration
 
@@ -89,7 +89,7 @@ For the plugin in development: open `about:debugging` in Firefox, load `job-boar
 
 ## Deploying to a cluster
 
-job-store ships as a container image (`ghcr.io/dev-dull/job-store`, tagged `:latest` and `:<git sha>`) and a Helm chart. The image bundles the signed Firefox plugin; the chart runs the Deployment + Service, a PVC for `jobs.db`, the API-key Secret, optional Ingress + TLS, the poller as a CronJob, and optionally the MCP server (`ghcr.io/dev-dull/job-store-mcp`, off by default). See [`job-store/helm/README.md`](job-store/helm/README.md). For the end-to-end picture of how dev, build, signing, and deploy fit together, see the [root README](../README.md#how-it-all-works-together).
+job-store ships as a container image (`ghcr.io/dev-dull/job-store`, tagged `:latest` and `:<git sha>`) and a Helm chart. The image bundles the signed Firefox plugin when a `plugin-latest` release exists at build time (otherwise the inbox has no install link and `/extension` returns 404); the chart runs the Deployment + Service, a PVC for `jobs.db`, the API-key Secret, optional Ingress + TLS, the poller as a CronJob, and optionally the MCP server (`ghcr.io/dev-dull/job-store-mcp`, off by default). See [`job-store/helm/README.md`](job-store/helm/README.md). For the end-to-end picture of how dev, build, signing, and deploy fit together, see the [root README](../README.md#how-it-all-works-together).
 
 ## Component-specific docs
 

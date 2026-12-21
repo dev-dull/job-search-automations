@@ -63,7 +63,7 @@ The poller is a **pure HTTP client** of job-store — it holds no DB access. It 
 
 The backend URL comes from `--backend` or the `JOB_STORE_URL` env var (default `http://127.0.0.1:5000`). `--max-new N` caps per-target spend on first polls of big tenants (the Helm chart passes `--max-new 50`). `--locations` / `--deny-locations` override the stored allow/deny lists for one run; `--set-locations` / `--set-deny-locations` save new ones.
 
-Each score POST waits up to 120 s. After two scoring timeouts in one run the poller stops submitting (the job-store is likely overloaded or the Anthropic API is down) rather than keep stamping targets as polled.
+Each score POST waits up to 120 s. After two scoring timeouts in one run the poller stops submitting postings for scoring (the job-store is likely overloaded or the Anthropic API is down). It still stamps the remaining targets as polled, so `last_polled` doesn't show which targets had scoring skipped; the exit code below does.
 
 | Exit code | Meaning |
 |---|---|
@@ -156,7 +156,7 @@ Companies UI + JSON read. `POST /companies/<id>` edits a target, `POST /companie
 
 - **Workday** URLs (careers page, job-detail link, or bare tenant host) are resolved to `{host, lang?, site}` and **verified against the live CXS API before saving** — an unresolvable site is rejected with a 422 instead of creating a target that 404s on every poll.
 - **Rippling** board slugs are verified against the public board API before saving.
-- **iCIMS** tenants are probed for the crawlable classic-iframe listing at create time — crawlable tenants (e.g. HealthEdge) become watchable; bot-guarded ones (e.g. Rivian) are rejected with a clear error (plugin-only scoring still works for individual postings).
+- **iCIMS** tenants are probed for the crawlable classic-iframe listing at create time — crawlable tenants become watchable; bot-guarded ones are rejected with a clear error (plugin-only scoring still works for individual postings).
 - **Greenhouse custom domains** (e.g. `jobs.elastic.co`) expose no board token in the page; paste a posting link carrying `gh_jid` and the backend guesses candidate tokens from the domain, **verifies the specific posting exists on that board**, and stores the canonical `boards.greenhouse.io/<board>` target. A wrong guess (or a closed posting) fails closed.
 
 ### `GET /resume`
@@ -195,7 +195,7 @@ These import `db` directly, so they run where `jobs.db` lives (in the cluster, `
 
 | Script | Spends money? | What it does |
 |---|---|---|
-| `rescore.py [--limit N] [--dry-run] [--gate-backfill]` | yes, bounded by `--limit` (default 50) | Re-scores the top-N open rows by fit that lack a desirability score (or, with `--gate-backfill`, predate hard gates) |
+| `rescore.py [--limit N] [--dry-run] [--gate-backfill]` | yes, bounded by `--limit` (default 50) | Default: re-scores the top-N open rows by fit that lack a desirability score. `--gate-backfill`: re-scores the top-N rows by stored rank that predate hard gates, **including applied rows** (they're the backtest's label set) |
 | `regate.py [--dry-run] [--list]` | no | Recomputes each row's `gated` flag from its stored gate evidence after the gate rule changes |
 | `backtest_rank.py [--top N]` | no | Read-only: how many applied postings the current formula would put in the top N |
 | `backfill_workday_titles.py [--dry-run] [--all]` | no (Workday API only) | One-shot repair of Workday rows stored with the site banner as their title |

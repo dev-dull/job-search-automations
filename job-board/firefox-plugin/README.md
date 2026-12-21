@@ -117,9 +117,13 @@ To revoke later: `about:addons` → Job Fit Scorer → Permissions → uncheck t
 
 The plugin stores the most recent ~200 scoring results in `browser.storage.local` under `scoreCache`, keyed by the canonical posting id (`gh:N`, `ashby:<uuid prefix>`, `lever:…`, `rippling:…`, `icims:<tenant>:N`, `taleo:<org>:N`, `linkedin:N`, or a normalized URL for non-canonicalizable pages). On a cache hit, the popup renders instantly and the toolbar badge picks up the score number; on a cache miss, the background script asks the backend via `GET /jobs/score?url=<encoded>` and populates the cache from there.
 
-The **Evaluate** button only appears when neither cache knows the posting (the backend lookup matches by dedupe key, so other URL forms of a scored posting are found). Evaluate, Re-score and the error Retry all POST with `force: true`, so Re-score always pays for a fresh scoring call.
+The **Evaluate** button appears when neither cache knows the posting. The backend lookup matches by dedupe key, so other URL forms of a scored posting are found, but if the lookup itself fails (backend unreachable, an error response) Evaluate can appear for a posting that's already scored. Evaluate, Re-score and the error Retry all POST with `force: true`, so each click pays for a fresh scoring call; if you're unsure, reopen the popup once the backend is reachable before clicking Evaluate.
 
-If the backend is already scoring the same posting (from the poller, the overnight agent or the MCP server) it answers `409` with `in_flight: true`; if too many scoring calls are running it answers `429`. Neither is charged. The popup shows both as "backend scoring failed: HTTP 409/429": wait a minute and reopen the popup, and the finished score loads from the backend.
+The popup shows refusals as "backend scoring failed: HTTP 409/429 …", followed by the start of the backend's answer. None of them is charged:
+
+- `429` (`busy`): too many scoring calls are running. Try again in a minute.
+- `409` with `in_flight: true`: something else (the poller, the overnight agent, the MCP server) is scoring this posting right now. Reopen the popup in a minute and the finished score loads from the backend.
+- Any other `409`: a different posting already holds this URL's dedupe key (Ashby, Lever and Rippling keys are truncated), so this one can't be stored. Read the error text.
 
 ## Manual paste
 
