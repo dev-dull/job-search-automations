@@ -805,11 +805,21 @@ class JobsApiTest(unittest.TestCase):
         self.assertEqual(set(rows), {1, 2, 3})
         self.assertIn("🔌", rows[1])
         self.assertNotIn("🤖", rows[1])
+        self.assertIn('title="Submitted over MCP by hermes"', rows[1])
         self.assertIn('aria-label="Submitted over MCP by hermes"', rows[1])
         self.assertIn("🤖", rows[2])
         self.assertNotIn("🔌", rows[2])
+        self.assertIn('title="Auto-discovered by greenhouse poller"', rows[2])
         self.assertIn('aria-label="Auto-discovered by greenhouse poller"', rows[2])
         self.assertNotIn("source-badge", rows[3])
+
+    def test_mcp_badge_without_a_client_name(self):
+        jid = _job(1)
+        with db.cursor() as conn:
+            conn.execute("UPDATE jobs SET discovered_by = 'mcp:' WHERE id = ?", (jid,))
+        page = self.client.get("/").get_data(as_text=True)
+        self.assertIn('aria-label="Submitted over MCP"', page)
+        self.assertNotIn("Submitted over MCP by", page)
 
     def test_stale_inbox_form_does_not_undo_an_api_rejection(self):
         jid = _job(1)
