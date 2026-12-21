@@ -60,22 +60,18 @@ probes:
     timeoutSeconds: 3
 
 # Extra environment variables appended to the container, as a list of
-# {name, value} (or {name, valueFrom}) entries. Server-side scoring needs
-# ANTHROPIC_API_KEY and RESUME_PATH — those are wired via the Secret (issue #37);
-# until that lands, the inbox runs and probes pass without them (scoring fails
-# until configured). Use extraEnv for any other app-level config.
+# {name, value} (or {name, valueFrom}) entries. ANTHROPIC_API_KEY and
+# RESUME_PATH are wired from the Secret below; use extraEnv for any other
+# app-level config (SCORING_CONCURRENCY, PREFERENCES_PATH, ...).
 extraEnv: []
 
-# Persistent storage for jobs.db (and its WAL/SHM siblings, which MUST sit on
-# the same volume). When disabled, /data is an emptyDir — fine for dev/test
-# clusters where the inbox is disposable.
 # Anthropic API key + resume content. The resume is a Secret (not a ConfigMap)
 # because it holds personal information.
 secret:
   # true: the chart creates the Secret from the values below (quick start).
   # false: set existingSecret to a Secret you manage out-of-band
   # (sealed-secrets / external-secrets / SOPS / Vault) that carries the same two
-  # keys — `anthropic-api-key` and `resume.yaml`.
+  # keys — `anthropic-api-key` and `resume`.
   create: true
   existingSecret: ""
   # API key is always required. The resume requirement is conditional — see
@@ -97,6 +93,9 @@ resume:
   # initContainers + extraVolumes/extraVolumeMounts at resume.path.
   fromSecret: true
 
+# Persistent storage for jobs.db (and its WAL/SHM siblings, which MUST sit on
+# the same volume). When disabled, /data is an emptyDir — fine for dev/test
+# clusters where the inbox is disposable.
 persistence:
   enabled: true
   # "" uses the cluster's default StorageClass; "-" disables dynamic

@@ -1,11 +1,11 @@
 # iCIMS adapter: investigation notes
 
 **Date**: 2026-06-04
-**Status**: Implemented for classic-iframe tenants (`job-store/adapters/icims.py`, issue #29, 2026-07-19): listing via `jobs/search?ss=1&in_iframe=1&pr=N`, detail via the job page's `?in_iframe=1` ld+json, and per-tenant crawlability verified at create time — which resolves the per-tenant-variance objection below. Bot-guarded tenants (like the Rivian case that prompted this doc) still correctly fail at create. Kept for the recon rationale.
+**Status**: Implemented for classic-iframe tenants (`job-store/adapters/icims.py`, issue #29, 2026-07-19): listing via `jobs/search?ss=1&in_iframe=1&pr=N`, detail via the job page's `?in_iframe=1` ld+json, and per-tenant crawlability verified at create time — which resolves the per-tenant-variance objection below. Bot-guarded tenants (like the Rivian case that prompted this doc) still correctly fail at create. iCIMS postings can also be submitted URL-only (`icims.fetch_posting`). `probe_embedded_ats()` still has no iCIMS wrapper probe (step 5 below). The "Current decision" and "Related files" sections are the pre-implementation state. Kept for the recon rationale.
 
 ## Context
 
-User flagged that the Rivian careers page (`https://careers.rivian.com/careers-home/jobs`) doesn't register on the plugin for watching via the poller. Investigation traced the page to iCIMS as the backing ATS.
+The Rivian careers page (`https://careers.rivian.com/careers-home/jobs`) doesn't register on the plugin for watching via the poller. Investigation traced the page to iCIMS as the backing ATS.
 
 The plugin's `deriveCareersUrl()` in `firefox-plugin/lib.js` only recognizes hostnames for Greenhouse, Ashby, Lever, and Workday (the four ATSes with poller adapters). iCIMS pages render no watch bar, and the `/companies` create endpoint would reject the URL as unsupported.
 
@@ -44,7 +44,7 @@ Three specific iCIMS blockers we observed:
 
 ## Current decision
 
-Defer until there's a real driver (e.g., a high-fit iCIMS-hosted role you want to track over time, or several iCIMS customers piling up in the inbox). The 22 iCIMS rows already in the DB from earlier plugin browsing skew low-fit, which weakens the ROI argument.
+Defer until there's a real driver (e.g., a high-fit iCIMS-hosted role you want to track over time, or several iCIMS customers piling up in the inbox).
 
 Manual fallback that works today: bookmark `careers.rivian.com/careers-home/jobs`, visit periodically, score interesting roles via the plugin.
 
@@ -62,7 +62,7 @@ Manual fallback that works today: bookmark `careers.rivian.com/careers-home/jobs
 4. Update `detect_ats()` in `app.py` to detect iCIMS host patterns.
 5. Update `probe_embedded_ats()` in `app.py` so the auto-resolve path can recover when a user pastes a customer-domain URL that wraps iCIMS.
 
-## Related files (current state, no iCIMS code yet)
+## Related files (as of this investigation, before iCIMS support)
 
 - `job-store/adapters/__init__.py`: `ADAPTERS` dispatch dict (Greenhouse, Ashby, Lever, Workday)
 - `job-store/adapters/{greenhouse,ashby,lever,workday}.py`: existing reference implementations

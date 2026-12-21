@@ -5,7 +5,13 @@
 > the poller is now a pure HTTP client (no shared DB) running as a Kubernetes
 > CronJob, not a homelab cron; job-store is containerized and deployed via a Helm
 > chart and can be exposed over Ingress + TLS (with an auth caveat), not strictly
-> local-only; the autonomous crawler and local-Gemma pre-filter were never built.
+> local-only; the autonomous crawler was built later as the overnight discovery
+> agent ([`../overnight/`](../overnight/README.md)), with a self-hosted LLM
+> prescreen (not Gemma); an MCP server ([`../job-store-mcp/`](../job-store-mcp/README.md))
+> now lets an AI agent triage the board and submit postings; dedupe is by
+> platform `dedupe_key`, not URL; and the ranking formula below has been
+> replaced (see [`../job-store/README.md`](../job-store/README.md#ranking-math)).
+> The links to per-subproject plan documents near the end were never written.
 > For how things actually work today, see the [root README](../../README.md#how-it-all-works-together)
 > and [`../README.md`](../README.md). Kept for design rationale.
 
@@ -94,7 +100,7 @@ Pulls `status='discovered'` rows, runs analysis, writes `fit_score` + `analysis_
 |---|---|
 | Browser plugin (`firefox-plugin/`) | **Anthropic API + Claude Haiku 4.5**, prompt-cached resume. ~$5–12/month at expected volume. Already shipped; no local infra needed. |
 | Targeted-company poller | Same as plugin to start (shared analysis worker); revisit if volume turns out large. |
-| Autonomous crawler | **Two-stage** — local Gemma (pre-filter, on homelab RTX 2080 once available) + Anthropic API for the survivors. This is where the local-inference investment actually pays back. |
+| Autonomous crawler | **Two-stage** — local Gemma (pre-filter, on a local GPU host once available) + Anthropic API for the survivors. This is where the local-inference investment actually pays back. |
 
 **Interim hosting (until homelab GPU is ready):** Anthropic API only, no local Gemma. The crawler isn't built yet anyway, so this isn't a stopgap for anything in production — just the default for the plugin and poller paths.
 
@@ -151,13 +157,13 @@ Stack: Flask + a single HTML page with a sortable table, status filters, and cli
 | component | host | rationale |
 |---|---|---|
 | SQLite DB + Flask UI | homelab | always-on, persistent, single-user, no cost |
-| Local Gemma inference (pre-filter) | homelab GPU (RTX 2080) | zero marginal cost |
+| Local Gemma inference (pre-filter) | homelab GPU | zero marginal cost |
 | Frontier API calls (analysis) | from the homelab worker | no infra, just an API key |
 | Targeted-company poller | homelab cron | low CPU, scheduled, can tolerate restarts |
-| Autonomous crawler | DigitalOcean droplet | residential homelab IPs may get flagged by job boards; rotate from a clean cloud IP |
+| Autonomous crawler | a small cloud VM | residential homelab IPs may get flagged by job boards; rotate from a clean cloud IP |
 | Browser plugin | local (browser) | by definition |
 
-AWS credits stay in reserve — burst analysis if backlog grows, or fail-over hosting if the homelab is down. No day-to-day AWS dependency.
+Cloud capacity stays in reserve — burst analysis if backlog grows, or fail-over hosting if the homelab is down. No day-to-day cloud dependency.
 
 ## Application handoff
 
@@ -181,7 +187,7 @@ Currently the CSV is updated by hand. In the new system:
 ## Research items (do these before kicking off subprojects)
 
 1. **Model bake-off** — Anthropic vs Gemini vs local-prefilter+frontier. Score 5–10 historical CSV rows with each, compare ranking against actual callback/offer outcomes. Blocks the analysis subproject.
-2. **Gemma sizing** — confirm 4B int4 fits and runs at acceptable latency on the 1660 Super (so the 2080 stays free for anything that needs more VRAM). Blocks the pre-filter design.
+2. **Gemma sizing** — confirm 4B int4 fits and runs at acceptable latency on the smaller GPU (so the larger one stays free for anything that needs more VRAM). Blocks the pre-filter design.
 3. **Volume estimate** — how many listings/week will the three producers actually emit? Drives whether the pre-filter is needed at all, and whether SQLite is sufficient long-term.
 
 ## Subproject planning sessions

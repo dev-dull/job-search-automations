@@ -148,7 +148,7 @@ def _resume_path() -> Path:
         raise RuntimeError(
             "RESUME_PATH is not set. Point it at your resume file (any text "
             "format — YAML, JSON, Markdown, LaTeX, HTML), "
-            "e.g. RESUME_PATH=~/wip/resume/resume_details.yaml"
+            "e.g. RESUME_PATH=/path/to/resume.yaml"
         )
     return Path(override).expanduser()
 

@@ -7,8 +7,16 @@
 > longer 127.0.0.1-only** — the Helm chart can expose it via Ingress + TLS (it
 > remains unauthenticated, so expose only on a trusted network). Kept for design
 > rationale; for current behavior see [`../job-store/README.md`](../job-store/README.md).
+>
+> **Also changed since (Dec 2026):** there is no `/jobs/<id>/rescore` or
+> `/companies/<id>/rebuild-deny-list` endpoint (re-scoring is `rescore.py`, or
+> `POST /jobs/score` with `force`); per-call usage is returned in the response,
+> not stored; the analysis schema adds a desirability score and hard gates with
+> quoted evidence; `max_tokens` is 16000; the resume is re-read on every call;
+> and the MCP server can submit a URL alone, which job-store fetches from the
+> ATS itself ("strict" submissions). Scoring is also guarded by a per-posting
+> claim (409) and a concurrency cap (429).
 
-**Author:** Alastair Drong + Claude
 **Date:** 2026-05-19 (implemented since)
 
 ## Goal

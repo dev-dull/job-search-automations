@@ -24,8 +24,8 @@ helm lint ./helm
 
 ## What this chart covers
 
-This is the deployment + service **skeleton** (issue #35). Sibling concerns are
-separate charts/issues, added incrementally:
+One chart covers the whole job-store deployment. Each concern was added under
+its own issue:
 
 | Concern | Issue | Status |
 |---|---|---|
@@ -47,7 +47,9 @@ separate charts/issues, added incrementally:
 | `replicaCount` | `1` | **must stay 1** — see below |
 | `resources` | 100m/128Mi req, 500m/512Mi limit | tune with profiling data |
 | `service.type` / `service.port` | `ClusterIP` / `5000` | |
-| `extraEnv` | `[]` | list of `{name, value}` appended to the container |
+| `extraEnv` | `[]` | list of `{name, value}` appended to the container; app settings without a chart value go here (e.g. `SCORING_CONCURRENCY`, `PREFERENCES_PATH`, `COMPANY_ADJUSTMENTS_PATH`, `ANTHROPIC_MODEL`) |
+| `probes.liveness.*` / `probes.readiness.*` | `GET /healthz`; see `values.yaml` | initial delay, period, timeout |
+| `nameOverride` / `fullnameOverride` | `""` | standard chart name overrides |
 | `persistence.enabled` | `true` | PVC for `jobs.db`; `false` → disposable `emptyDir` |
 | `persistence.storageClass` | `""` | `""` = cluster default; `"-"` = no dynamic provisioning; else the class name |
 | `persistence.size` | `5Gi` | generous for a single-user inbox |
@@ -73,6 +75,10 @@ separate charts/issues, added incrementally:
 | `poller.scheduleSpec.timesPerDay` | `6` | used when `times` empty; evenly spaced |
 | `poller.args` | `["--max-new","50"]` | poller CLI args |
 | `poller.concurrencyPolicy` | `Forbid` | no overlapping poll runs |
+| `poller.image.*` | `""` | poller image; blank fields fall back to the main `image.*` |
+| `poller.successfulJobsHistoryLimit` / `poller.failedJobsHistoryLimit` | `1` / `3` | finished Jobs kept |
+| `poller.activeDeadlineSeconds` | `1800` | a poll run is killed after 30 minutes |
+| `poller.resources` | 50m/64Mi req, 500m/256Mi limit | |
 
 ## Secrets
 
@@ -323,7 +329,9 @@ to, set `mcp.existingSecret` again right away.
 | `mcp.maxWritesPerHour` | `20` | cap on dismiss / outcome / mark-applied |
 | `mcp.maxSubmissionsPerDay` | `10` | paid `submit_posting` calls per rolling 24 h; `-1` uncapped, `0` disables the tool |
 | `mcp.maxFailedAuth` / `mcp.failedAuthWindowSec` | `10` / `300` | failed-attempt breaker |
-| `mcp.service.port` | `8080` | |
+| `mcp.image.pullPolicy` | `IfNotPresent` | |
+| `mcp.service.type` / `mcp.service.port` | `ClusterIP` / `8080` | |
+| `mcp.resources` | see `values.yaml` | |
 | `mcp.ingress.*` | disabled | same shape as `ingress.*` |
 
 > ⚠️ The MCP token protects only the MCP server. **The job-store Service is
@@ -349,9 +357,13 @@ here. See [`../../firefox-plugin/README.md`](../../firefox-plugin/README.md).
   rolling update's brief overlap) means two SQLite writers and a corrupt DB.
   Do not switch to `RollingUpdate` or scale up until the data layer becomes
   Postgres or similar.
-- The pod runs **non-root with a read-only root filesystem**. Two `emptyDir`
-  mounts provide the only writable paths: `/data` (the DB) and `/tmp`
-  (gunicorn's worker heartbeat + control socket, via `HOME=/tmp`).
+- The pod runs **non-root with a read-only root filesystem**. The only writable
+  paths are `/data` (the DB: the PVC, or an `emptyDir` when
+  `persistence.enabled: false`) and an `emptyDir` at `/tmp` (gunicorn's worker
+  heartbeat + control socket, via `HOME=/tmp`).
+- The poller exits `3` when scoring stops after repeated timeouts; the CronJob's
+  `podFailurePolicy` fails that Job instead of retrying it, so a struggling
+  job-store isn't hit again straight away.
 
 ## Quick check after install
 

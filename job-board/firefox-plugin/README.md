@@ -6,7 +6,7 @@ The plugin holds no API key, no resume, and no scoring prompt. Server-side scori
 
 ## What it does
 
-- Recognizes job postings on Greenhouse, Ashby, Lever, Workday, LinkedIn, iCIMS, BambooHR, Workable, Gem, Rippling, and IBM Careers.
+- Recognizes job postings on Greenhouse, Ashby, Lever, Workday, LinkedIn, iCIMS, BambooHR, Workable, Gem, Rippling, Taleo, and IBM Careers.
 - Extracts the JD via in-page DOM selectors (tier-1 ATS-specific, tier-2 generic), with fallbacks to canonical APIs (Greenhouse `boards-api` and Ashby `posting-api`) when the in-page DOM is JS-rendered.
 - POSTs the JD to `job-store/jobs/score` (no `fit_score` in the body so the backend scores it). Renders the structured response.
 - Local cache of recent scores so re-opening on the same URL renders instantly without round-tripping the backend.
@@ -18,7 +18,7 @@ The plugin holds no API key, no resume, and no scoring prompt. Server-side scori
 
 - **`manifest.json`** Manifest V3. `host_permissions` for the supported ATS hosts plus localhost (for the default backend URL). `optional_host_permissions: ["*://*/*"]` so the user can grant access to a hosted backend URL at runtime.
 - **`background.js`** Sets the briefcase emoji icon via OffscreenCanvas. Listens to `tabs.onActivated`, `tabs.onUpdated`, and `browser.storage.onChanged` for `scoreCache` to keep the toolbar badge in sync per tab.
-- **`lib.js`** Loaded into both popup and background. Holds the score cache, the URL canonicalizer (`linkedin:<id>` / `gh:<id>` / `ashby:<id>` collapse forms), the careers-index URL detector, and the backend-lookup fallback.
+- **`lib.js`** Loaded into both popup and background. Holds the score cache, the URL canonicalizer (`gh:`, `ashby:`, `lever:`, `rippling:`, `icims:`, `taleo:`, `linkedin:` collapse forms, mirroring the backend's dedupe keys), the careers-index URL detector, and the backend-lookup fallback.
 - **`popup.html` / `popup.js` / `popup.css`** The action popup. Handles the extract → POST → render flow, the cache notice, the watch bar, the Re-score button, the manual-paste fallback, and the "this is your job-store inbox" state.
 - **`options.html` / `options.js` / `options.css`** Settings page. Only setting is the backend URL. Localhost works out of the box; any other host triggers a one-time Firefox permission prompt the first time you click Save or Test.
 
@@ -115,9 +115,11 @@ To revoke later: `about:addons` → Job Fit Scorer → Permissions → uncheck t
 
 ## Local cache
 
-The plugin stores the most recent ~200 scoring results in `browser.storage.local` under `scoreCache`, keyed by the canonical posting id (`gh:N`, `ashby:N`, `linkedin:N`, or a normalized URL for non-canonicalizable pages). On a cache hit, the popup renders instantly and the toolbar badge picks up the score number; on a cache miss, the background script asks the backend via `GET /jobs/score?url=<encoded>` and populates the cache from there.
+The plugin stores the most recent ~200 scoring results in `browser.storage.local` under `scoreCache`, keyed by the canonical posting id (`gh:N`, `ashby:<uuid prefix>`, `lever:…`, `rippling:…`, `icims:<tenant>:N`, `taleo:<org>:N`, `linkedin:N`, or a normalized URL for non-canonicalizable pages). On a cache hit, the popup renders instantly and the toolbar badge picks up the score number; on a cache miss, the background script asks the backend via `GET /jobs/score?url=<encoded>` and populates the cache from there.
 
-The Re-score button bypasses both caches and forces a fresh `force: true` POST to the backend.
+The **Evaluate** button only appears when neither cache knows the posting (the backend lookup matches by dedupe key, so other URL forms of a scored posting are found). Evaluate, Re-score and the error Retry all POST with `force: true`, so Re-score always pays for a fresh scoring call.
+
+If the backend is already scoring the same posting (from the poller, the overnight agent or the MCP server) it answers `409` with `in_flight: true`; if too many scoring calls are running it answers `429`. Neither is charged. The popup shows both as "backend scoring failed: HTTP 409/429": wait a minute and reopen the popup, and the finished score loads from the backend.
 
 ## Manual paste
 
