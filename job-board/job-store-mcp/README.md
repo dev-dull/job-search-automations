@@ -11,17 +11,17 @@ needs no Anthropic key, and never opens the SQLite file.
 
 ## Tools
 
-| Tool | Kind | What it does |
-|---|---|---|
-| `search_inbox` | read | postings, best rank first; filters `status`, `gated`, `since`, `limit` |
-| `get_job` | read | one posting: scores, gates with evidence, strengths, gaps, outcome |
-| `get_score` | read | the stored analysis for a URL; **free**, never scores |
-| `is_seen` | read | whether the board already holds a URL, by its dedupe key |
-| `list_companies` | read | the watched companies |
-| `dismiss_job` | write | close a posting |
-| `record_outcome` | write | referral / callback / ghosted / rejected / offer / notes; only the fields given change |
-| `mark_applied` | write | record that the user applied |
-| `submit_posting` | **paid** | add a posting by its ATS URL and get the board's own opinion of it; capped per day (see below) |
+| Tool | Kind | Arguments | What it does |
+|---|---|---|---|
+| `search_inbox` | read | `status` (`open` default, `applied`, `closed`, `all`), `gated` (bool), `since` (`24h`, `7d`, ISO date), `limit` (1–200, default 25) | postings, best rank first |
+| `get_job` | read | `job_id` | one posting: scores, gates with evidence, strengths, gaps, outcome |
+| `get_score` | read | `url` | the stored analysis for a URL; **free**, never scores |
+| `is_seen` | read | `url` | whether the board already holds a URL, by its dedupe key: `seen`, `id`, `scored`, `ambiguous`, `candidates`, `dedupe_key` |
+| `list_companies` | read | — | the watched companies |
+| `dismiss_job` | write | `job_id`, `url` | close a posting |
+| `record_outcome` | write | `job_id`, `url`, at least one of referral / callback / callback_at / ghosted / rejected / offer / notes | only the fields given change |
+| `mark_applied` | write | `job_id`, `url`, optional `branch` (the board generates one if omitted) | record that the user applied; only open postings |
+| `submit_posting` | **paid** | `url` | add a posting by its ATS URL and get the board's own opinion of it; capped per day (see below) |
 
 The writes only record decisions the user made, and **none of them can be
 undone through the API**, so they're annotated destructive (and not
@@ -97,7 +97,11 @@ Each new posting makes **one paid scoring call**, so:
   holds a key, a different posting with the same prefix is refused, both here
   and by the poller's seen-check, until the keys are widened (#100).
 - **It checks the URL first:** an http(s) URL with a real host, up to 2,048
-  characters. A listing with under 100 characters of text isn't scored (422).
+  characters. The job-store is stricter and refuses (422, free) anything but
+  the posting's own `https://` URL with a lower-case host, no port or user
+  name, and, for Ashby, Lever and Rippling, the full posting UUID in lower case
+  (not a partial `ashby_jid`). A listing with under 100 characters of text
+  isn't scored (422).
 - **It runs one submission at a time.** Two submissions of the same posting
   can't both pass the dedupe check and both pay. Scoring also holds one of the
   job-store's four request threads while it waits, so running one at a time
@@ -175,6 +179,9 @@ bypasses it. Keep both on a trusted network.
 | `MCP_MAX_FAILED_AUTH` | `10` | |
 | `MCP_FAILED_AUTH_WINDOW_SEC` | `300` | |
 | `PORT` | `8080` | |
+
+Every numeric setting must be a whole number of at least 1, or the server won't
+start; only `MCP_MAX_SUBMISSIONS_PER_DAY` also accepts `0` and `-1`.
 
 The MCP endpoint is `/mcp` (Streamable HTTP). `/healthz` is open, for probes.
 

@@ -1,15 +1,15 @@
 # job-store
 
-Flask + SQLite backend for the Job Board stack. Serves the inbox UI, runs server-side scoring against Anthropic, holds the `jobs` / `outcomes` / `company_targets` / `settings` tables, and provides the HTTP endpoints the poller and firefox-plugin both call.
+Flask + SQLite backend for the Job Board stack. Serves the inbox UI, runs server-side scoring against Anthropic, holds the `jobs` / `outcomes` / `company_targets` / `settings` tables, and provides the HTTP endpoints every producer calls: the poller, the firefox-plugin, the overnight agent ([`../overnight/`](../overnight/README.md)) and the MCP server ([`../job-store-mcp/`](../job-store-mcp/README.md)).
 
-The poller (`poller.py`) is a standalone HTTP client of the backend (it shares only the `adapters` package). The high-priority branch tool (`branch_high_priority.py`) lives in this same Python package because it imports the backend's `db`, `ranking`, and `urls` modules directly.
+The poller (`poller.py`) is a standalone HTTP client of the backend (it shares only the `adapters` package). The maintenance scripts ([below](#maintenance-scripts)) live in this same Python package because they import the backend's `db` and `ranking` modules and open the SQLite file directly, so run them where the database lives.
 
 ## What it does
 
 - **Stores** every discovered job in `jobs.db` (SQLite). Dedupe by `dedupe_key` so the same posting reached via different URL shapes (Greenhouse embed wrapper vs `boards.greenhouse.io` direct) collapses to one row.
-- **Scores** server-side. Both the plugin and the poller POST a description with no `fit_score`; this service calls Anthropic with the resume (any text format — read verbatim) and the prompt, persists the analysis, returns the score.
-- **Ranks** on read with `fit_score * age_decay(posted_at) * platform_factor(ats)`. Recomputed every request so stale rows naturally drift down without needing a manual rerank pass.
-- **Triages** via the UI at `/`: ranked list, status filters, apply/dismiss/outcome buttons, cleanup-stale button, re-rank-all button.
+- **Scores** server-side. Producers POST a posting with no `fit_score` (the plugin, poller and overnight agent send the description; the MCP server sends only the URL and this service fetches the listing itself); this service calls Anthropic with the resume (any text format — read verbatim), the optional preferences, and the prompt, persists the analysis, returns the score. The analysis carries a fit score, a desirability score (with `PREFERENCES_PATH`), and hard-gate failures with quoted evidence.
+- **Ranks** on read: desirability-led blend of fit and desirability, per-company adjustment, age decay, platform factor, gate floor ([Ranking math](#ranking-math)). Recomputed every request so stale rows naturally drift down without needing a manual rerank pass.
+- **Triages** via the UI at `/`: the top 200 rows by rank (with a "Show all" link), status filters, each row's rank explained (fit, "want", gates with their evidence), apply/dismiss/outcome controls, source badges (🤖 poller, 🔌 MCP), cleanup-stale and re-rank-all buttons, and an "Install Firefox extension" link when a signed `.xpi` is available.
 - **Manages targets** via `/companies`: company_targets CRUD with per-company deny lists, last_polled timestamps, and an auto-resolve probe for wrapper pages that embed a supported ATS.
 
 ## Files
@@ -23,10 +23,11 @@ The poller (`poller.py`) is a standalone HTTP client of the backend (it shares o
 | `anthropic_client.py` | Resume loading, scoring prompt and schema, the Anthropic API call |
 | `poller.py` | Targeted-company poller CLI (see below) |
 | `branch_high_priority.py` | Bulk-creates branches in the resume repo for jobs above a fit/rank threshold |
+| `rescore.py` `regate.py` `backtest_rank.py` `backfill_workday_titles.py` | Maintenance scripts ([below](#maintenance-scripts)) |
 | `csv_import.py` | One-shot CLI to seed `outcomes` from a historical job-hunt CSV |
-| `adapters/{greenhouse,ashby,icims,lever,rippling,workday}.py` | Per-ATS `list_jobs(identifier) -> [job, …]` |
+| `adapters/{greenhouse,ashby,icims,lever,rippling,workday}.py` | Per-ATS `list_jobs(identifier) -> [job, …]` for the poller, and `fetch_posting(url)` for strict submissions |
 | `templates/index.html` `templates/companies.html` `static/style.css` | Inbox + companies UI |
-| `requirements.txt` | `flask` + `anthropic` |
+| `requirements.txt` | `flask`, `gunicorn`, and `anthropic` (pinned below 1.0) |
 
 ## Setup
 
@@ -35,7 +36,7 @@ cd job-board/job-store
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 export ANTHROPIC_API_KEY=sk-ant-...
-export RESUME_PATH=~/wip/resume/resume_details.yaml
+export RESUME_PATH=/path/to/resume.yaml
 flask --app app run --port 5000
 ```
 
@@ -60,7 +61,16 @@ Only rows flagged `Applied=TRUE` are imported.
 
 The poller is a **pure HTTP client** of job-store — it holds no DB access. It reads targets (`/companies.json`), existing URLs (`/jobs/urls`), and location settings (`/settings/locations`) over HTTP, walks each adapter's full response, skips already-seen postings (matched by dedupe key, so plugin-discovered URL variants count — #71), filters by deny list and location, lazy-fetches descriptions, POSTs survivors to `/jobs/score`, and stamps `last_polled` via `/companies/<id>/polled`. This lets it run anywhere with network reach to the backend (e.g. the Helm chart's CronJob).
 
-The backend URL comes from `--backend` or the `JOB_STORE_URL` env var (default `http://127.0.0.1:5000`). `--max-new N` caps per-target spend on first polls of big tenants.
+The backend URL comes from `--backend` or the `JOB_STORE_URL` env var (default `http://127.0.0.1:5000`). `--max-new N` caps per-target spend on first polls of big tenants (the Helm chart passes `--max-new 50`). `--locations` / `--deny-locations` override the stored allow/deny lists for one run; `--set-locations` / `--set-deny-locations` save new ones.
+
+Each score POST waits up to 120 s. After two scoring timeouts in one run the poller stops submitting postings for scoring (the job-store is likely overloaded or the Anthropic API is down). It still stamps the remaining targets as polled, so `last_polled` doesn't show which targets had scoring skipped; the exit code below does.
+
+| Exit code | Meaning |
+|---|---|
+| `0` | Run finished (individual targets may have failed) |
+| `1` | No targets are configured, or every polled target's adapter failed (an unreachable backend also ends the run with a non-zero exit) |
+| `2` | `--target` names no known target |
+| `3` | Scoring stopped after repeated timeouts. The chart's CronJob `podFailurePolicy` fails the Job on this code without retrying it |
 
 ## HTTP API
 
@@ -74,7 +84,7 @@ A request sent with `"strict": true` (the MCP server sends it) carries only `url
 
 Refuses (409, before any scoring) a URL whose dedupe key belongs only to a different posting, or that only partly identifies one (an 8-character `ashby_jid` is never assumed to be the stored posting): Ashby, Lever and Rippling keys keep only 8 hex digits of the posting UUID, so two postings can share one, and the new posting would otherwise be merged into the other's row.
 
-Called by the plugin (extract-and-post) and the poller (after filtering). Body:
+Called by the plugin (extract-and-post), the poller (after filtering) and the overnight agent. Body:
 
 ```json
 {
@@ -86,7 +96,7 @@ Called by the plugin (extract-and-post) and the poller (after filtering). Body:
 }
 ```
 
-Backend canonicalizes the URL, dedupes via `dedupe_key`, calls Anthropic if the row is new (or `force: true` is set), persists `analysis_json`, returns `{id, fit_score, company, analysis, rank_score, status}`. Legacy callers that already have a `fit_score` and `analysis` skip the Anthropic step.
+Backend canonicalizes the URL, dedupes via `dedupe_key`, calls Anthropic if the row is new (or `force: true` is set), persists `analysis_json`, returns `{id, fit_score, company, title, analysis, rank_score, status}` (plus `usage` on a paid call). A posting already scored returns its stored analysis with `cached: true` and `scored_at`, for free. A description under 100 characters is stored unscored (status `discovered`) rather than paid for; a strict listing that short gets 422. A scoring failure gets 502. Legacy callers that already have a `fit_score` and `analysis` skip the Anthropic step.
 
 ### `GET /jobs/score?url=<encoded>`
 
@@ -106,7 +116,11 @@ One job, decorated like a `GET /jobs` row, including its outcome fields.
 
 ### `GET /jobs/seen?url=<encoded>`
 
-Whether the board already holds this posting, matched by dedupe key (computed server-side, so URL variants and tracking params still match). Returns `{url, dedupe_key, seen, id, row_url, status, scored, ambiguous, candidates}` (`row_url` is the matched row's stored URL). When several rows share the key, `id` is the exact posting (same stored URL, else the same posting UUID); if that still leaves more than one, `ambiguous` is true and `candidates` lists them. `seen` with `id: null` means the key is known but every row with it is a different posting. Never scores.
+Whether the board already holds this posting, matched by dedupe key (computed server-side, so URL variants and tracking params still match). Returns `{url, dedupe_key, seen, id, row_url, status, scored, ambiguous, candidates, api}` (`row_url` is the matched row's stored URL). When several rows share the key, `id` is the exact posting (same stored URL, else the same posting UUID); if that still leaves more than one, `ambiguous` is true and `candidates` lists them. `seen` with `id: null` means the key is known but every row with it is a different posting. `api` is the job-store's API level (currently `2`); clients such as the MCP server check it before relying on newer behaviour. Never scores.
+
+### `GET /jobs/urls`
+
+The seen-set: `{"urls": [...], "dedupe_keys": [...]}`. Producers fetch it once per run and skip postings whose key is already known (re-scoring is the main way to waste money).
 
 ### `POST /jobs/<id>/{apply,dismiss,outcome}`
 
@@ -134,42 +148,64 @@ Redeploying the newer version can't bring back what they deleted. If you must go
 
 The `cleanup` liveness probe only fetches plain http(s) URLs on the default port and never follows redirects (a 3xx counts as alive), since it runs from the job-store's network against URLs producers supplied.
 
-`rerank` recomputes and persists `rank_score` for every row (mostly cosmetic since reads recompute live). `cleanup` deletes age-aged and dead-URL rows in `discovered`/`ranked` status that have no outcome data; threshold via the `cleanup_days_threshold` setting.
+`rerank` recomputes and persists `rank_score` for every row (mostly cosmetic since reads recompute live). `cleanup` deletes aged and dead-URL rows in `discovered`/`ranked` status that have no outcome data. The age threshold defaults to 35 days; a `days` form field (1–365) overrides it and is saved as the `cleanup_days_threshold` setting. Workday and Ashby postings are judged gone through their own APIs rather than the HTTP status of the page.
 
 ### `/companies` `/companies/<id>` `/companies.json`
 
-Companies UI + JSON read. POST `/companies` accepts a careers URL; if it isn't on a supported ATS, the backend fetches it and looks for an embedded Greenhouse/Ashby/Lever/Workday board. Probe-at-create checks keep bad targets out:
+Companies UI + JSON read. `POST /companies/<id>` edits a target, `POST /companies/<id>/delete` removes it, and `POST /companies/<id>/polled` stamps `last_polled` (the poller calls it). With `Accept: application/json`, `POST /companies` answers JSON instead of redirecting (the plugin's "watch this company" button uses this). POST `/companies` accepts a careers URL; if it isn't on a supported ATS, the backend fetches it and looks for an embedded Greenhouse/Ashby/Lever/Workday board. Probe-at-create checks keep bad targets out:
 
 - **Workday** URLs (careers page, job-detail link, or bare tenant host) are resolved to `{host, lang?, site}` and **verified against the live CXS API before saving** — an unresolvable site is rejected with a 422 instead of creating a target that 404s on every poll.
 - **Rippling** board slugs are verified against the public board API before saving.
-- **iCIMS** tenants are probed for the crawlable classic-iframe listing at create time — crawlable tenants (e.g. HealthEdge) become watchable; bot-guarded ones (e.g. Rivian) are rejected with a clear error (plugin-only scoring still works for individual postings).
+- **iCIMS** tenants are probed for the crawlable classic-iframe listing at create time — crawlable tenants become watchable; bot-guarded ones are rejected with a clear error (plugin-only scoring still works for individual postings).
 - **Greenhouse custom domains** (e.g. `jobs.elastic.co`) expose no board token in the page; paste a posting link carrying `gh_jid` and the backend guesses candidate tokens from the domain, **verifies the specific posting exists on that board**, and stores the canonical `boards.greenhouse.io/<board>` target. A wrong guess (or a closed posting) fails closed.
 
 ### `GET /resume`
 
-Returns the on-disk resume (content, mtime, sha256). Used by the plugin and as a sanity-check that `RESUME_PATH` resolves.
+Returns the on-disk resume (path, content, mtime, sha256). Used by the plugin and the overnight agent, and as a sanity-check that `RESUME_PATH` resolves.
+
+### Other routes
+
+- `GET /healthz` — liveness/readiness probe.
+- `GET /settings/locations`, `POST /settings/locations` — the poller's location allow/deny lists.
+- `GET /extension`, `GET /extension/updates.json` — the signed Firefox `.xpi` and its update manifest, when `EXTENSION_DIST_DIR` holds one.
 
 ## Ranking math
 
 ```
-rank_score = fit_score * age_decay(posted_at OR discovered_at) * platform_factor(ats)
+base = 0.7 * desirability + 0.3 * fit        # when the posting has a desirability score
+     = 0.6 * fit                             # preferences configured, desirability still pending
+     = fit                                   # no PREFERENCES_PATH at all
+base = clamp(base + company_adjustment, 0, 100)
 
-age_decay(d):
-  days = today - d
-  return clamp(1.0 - days / 45, 0.3, 1.0)
+rank = min(100, base * age_decay(posted_at OR discovered_at) * platform_factor(ats))
+rank = 0.05 * fit                            # instead, if any hard gate failed
 
-platform_factor(p):
-  smoothed = (callbacks + 2) / (applied + 10)
-  return clamp(0.5 + (smoothed / global_callback_rate) * 0.5, 0.5, 1.5)
+age_decay(d):     1.0 for the first 30 days, then slides linearly to 0.8 over 90 days;
+                  0.9 when there's no usable date
+platform_factor:  1.0 until 30 applications have outcomes; then the platform's callback
+                  rate, smoothed toward the global rate (prior strength 10), as
+                  0.5 + 0.5 * smoothed/global, clamped to 0.8–1.25
 ```
 
-Constants live at the top of `ranking.py`. Plan to revisit once you have at least 30 outcomes in the system; until then the smoothing prior dominates per-platform stats.
+`company_adjustment` comes from the optional `COMPANY_ADJUSTMENTS_PATH` file. Soft gates (matched by `ranking.SOFT_GATE_PATTERN`) are shown but don't floor the rank. Constants live at the top of `ranking.py`; `backtest_rank.py` measures a change against the postings you actually applied to.
+
+## Maintenance scripts
+
+These import `db` directly, so they run where `jobs.db` lives (in the cluster, `kubectl exec` into the job-store pod). Each has `--help`.
+
+| Script | Spends money? | What it does |
+|---|---|---|
+| `rescore.py [--limit N] [--dry-run] [--gate-backfill]` | yes, bounded by `--limit` (default 50) | Default: re-scores the top-N open rows by fit that lack a desirability score. `--gate-backfill`: re-scores the top-N rows by stored rank that predate hard gates, **including applied rows** (they're the backtest's label set) |
+| `regate.py [--dry-run] [--list]` | no | Recomputes each row's `gated` flag from its stored gate evidence after the gate rule changes |
+| `backtest_rank.py [--top N]` | no | Read-only: how many applied postings the current formula would put in the top N |
+| `backfill_workday_titles.py [--dry-run] [--all]` | no (Workday API only) | One-shot repair of Workday rows stored with the site banner as their title |
+| `branch_high_priority.py [--dry-run] [--fit-min N] [--rank-min N] [--limit N] [--resume-repo PATH]` | no | Creates a branch with `job.txt` in the resume repo for each open job above the thresholds, pushes it, and records the branch on the row |
 
 ## Production notes
 
-Single-writer SQLite, `PRAGMA journal_mode = WAL` for read concurrency. Suitable for one-user homelab use. For cluster deployment, see the (planned) Dockerfile and Helm chart issues on the repo.
+Single-writer SQLite, `PRAGMA journal_mode = WAL` for read concurrency. Suitable for one-user homelab use. For cluster deployment, see the Dockerfile below and the [Helm chart](helm/README.md).
 
-`flask run` is fine for dev. For something sustained, swap in `gunicorn -w 1 -b 127.0.0.1:5000 app:app` (single worker since SQLite tolerates one writer).
+`flask run` is fine for dev. For something sustained, run it the way the image does: `gunicorn -w 1 --threads 4 -b 127.0.0.1:5000 app:app`. One worker, because SQLite tolerates one writer and the scoring claims live in process memory; four threads, so the inbox and health probes stay responsive while up to `SCORING_CONCURRENCY` scoring calls run.
 
 ## Running with Docker
 
@@ -189,6 +225,12 @@ docker run --rm -p 5000:5000 \
 |---|---|---|
 | `ANTHROPIC_API_KEY` | injected at run | server-side scoring |
 | `RESUME_PATH` | injected at run | mount the resume read-only and point here |
+| `ANTHROPIC_MODEL` | optional | scoring model; defaults to `claude-haiku-4-5` |
+| `PREFERENCES_PATH` | optional | free-text description of the work you want; enables the desirability score |
+| `GROWTH_KEYWORDS` | optional | comma-separated phrases the scorer rewards as career growth |
+| `COMPANY_ADJUSTMENTS_PATH` | optional | per-company rank nudges (`Company: -25  # note` per line) |
+| `SCORING_CONCURRENCY` | optional | most scoring calls in flight at once (default 2) |
+| `EXTENSION_DIST_DIR` | set to `/app/extension` | where the signed Firefox `.xpi` served at `/extension` lives |
 | `JOBS_DB_PATH` | defaults to `/data/jobs.db` | DB location; keep it on the mounted volume so state survives restarts (WAL/SHM siblings land in the same dir). Unset, it defaults next to the code for local `flask run`. |
 
-CI builds and pushes `ghcr.io/dev-dull/job-store:{git-sha}` (and `:latest` on `main`) via `.github/workflows/build-job-store.yaml`.
+CI builds and pushes `ghcr.io/dev-dull/job-store:{git-sha}` (and `:latest` on `main`) via `.github/workflows/build-job-store.yaml`. `branch_high_priority.py` also reads `RESUME_REPO` (the resume repo's path) when `--resume-repo` isn't given.

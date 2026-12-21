@@ -227,7 +227,7 @@ def main(argv=None) -> int:
     parser.add_argument("--resume-repo",
                         default=os.environ.get("RESUME_REPO"),
                         help="path to the resume repo. Required: pass --resume-repo "
-                             "or set RESUME_REPO env var (e.g. ~/wip/resume).")
+                             "or set RESUME_REPO env var (e.g. /path/to/resume-repo).")
     args = parser.parse_args(argv)
 
     if not args.resume_repo:

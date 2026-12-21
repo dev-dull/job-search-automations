@@ -52,7 +52,7 @@ morning report and tune the funnel before letting it spend.
 | flag | default | |
 |---|---|---|
 | `--gates` | `$GATES_PATH` | **required** — your hard requirements, see below |
-| `--out` | — | report directory; keep it on durable storage |
+| `--out` | — | **required** — report directory; keep it on durable storage |
 | `--submit` | off | actually pay for authoritative scoring |
 | `--max-submit` | 25 | hard cap on paid calls per night |
 | `--sources` | `hn,wwr` | which collectors to run |
@@ -66,7 +66,8 @@ morning report and tune the funnel before letting it spend.
 | — | `$SOURCE_MIN_DELAY_S` / 2.0 | minimum seconds between requests to one host (source politeness) |
 | — | `$SOURCE_BLOCK_AFTER` / 1 | 403/429s from a host before dropping it for the night |
 | `--backend` | `$JOB_STORE` | job-store base URL (**required**) |
-| `--llm` | `$LLAMA_SWAP` | OpenAI-compatible LLM base URL |
+| `--llm` | `$LLAMA_SWAP` / `http://localhost:8080` | OpenAI-compatible LLM base URL |
+| — | `$DISCOVERY_USER_AGENT` | User-Agent for source requests; set it to name you and a contact path |
 
 ## The gates file
 
@@ -140,7 +141,18 @@ error recorded. A model problem must never silently shrink the funnel.
   cold-start timeout per posting into the next day's run. Failed screens are
   reported, never submitted.
 - `force` is never sent, so re-POSTing a known URL returns the cached analysis
-  free of charge.
+  free of charge. A cached answer still counts as one of the `--max-submit`
+  submissions in the run and the report.
+- Submissions send the screened description (they're not the job-store's
+  URL-only "strict" submissions, which only the MCP server uses). If the
+  job-store refuses one (`409` because another producer is scoring that
+  posting or a different posting holds its key, `429` because too many scoring
+  calls are running, `422`, or a `502` scoring failure) the agent prints
+  `submit failed … HTTP <code>` and moves on; it doesn't retry, and the slot
+  isn't given back. None of those refusals is charged except a `502`, which may
+  have been.
+- If the job-store has no resume configured (`GET /resume` returns 404) the
+  agent exits `2` before screening anything.
 - The seen-set is fetched before anything else and every known dedupe key skipped.
 - Sources use official APIs/feeds, send an honest User-Agent, and are
   rate-limited per host — and every source fetch shares a per-host circuit

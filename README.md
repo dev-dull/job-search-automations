@@ -1,57 +1,62 @@
 # Job Search Automations
 A collection of tools to help identify jobs and apply to them.
 
-The repo holds two distinct surfaces:
+The repo holds three independent surfaces:
 
-1. **Job Board** (`job-board/`): a runtime stack you self-host. Flask + SQLite backend, a CLI poller that walks targeted companies' ATS feeds, and a Firefox extension that scores postings as you browse. Server-side scoring against Anthropic. See [`job-board/README.md`](job-board/README.md).
+1. **Job Board** (`job-board/`): a runtime stack you self-host. A Flask + SQLite backend that scores postings against your resume with Anthropic, plus the things that feed it postings (a poller over companies' ATS feeds, a Firefox extension, an overnight discovery agent) and an MCP server that lets an AI agent read the board and submit postings. See [`job-board/README.md`](job-board/README.md).
 2. **GitHub Actions** (below): composite actions a separate resume-as-code repo invokes at commit time to qualify, tailor, and last-look a resume against a specific job description using Google Gemini.
+3. **Candidate agent** (`candidate-agent/`): an employer-facing agent that answers questions about the candidate from a private corpus. Not to be confused with the overnight discovery agent. See [`candidate-agent/README.md`](candidate-agent/README.md).
 
-The two surfaces are independent. You can use either without the other.
+Each surface works without the others.
 
 ## Job Board
 
-Three components living together in [`job-board/`](job-board/):
+The components living in [`job-board/`](job-board/):
 
 | Component | Role |
 |---|---|
-| **job-store** | Flask + SQLite backend. Inbox UI, scoring endpoint, dedupe, ranking math. |
-| **poller** | CLI that watches `company_targets` and posts new openings to job-store. |
-| **firefox-plugin** | Browser extension that scores postings via job-store and surfaces a "watch this company" button. |
+| **job-store** | Flask + SQLite backend. The single source of truth: inbox UI, scoring endpoint, dedupe, ranking math. |
+| **poller** | CLI (a CronJob in the Helm chart) that watches `company_targets` and posts new openings to job-store. |
+| **firefox-plugin** | Browser extension that scores the posting you're looking at via job-store and offers a "watch this company" button. |
+| **overnight agent** | Finds roles at companies *outside* the watch list (HN "Who is hiring", WeWorkRemotely), prescreens them on a local LLM, and submits the survivors. |
+| **job-store-mcp** | Optional MCP server: lets an AI agent search and triage the board and, within a daily cap, submit a posting URL for scoring as a second opinion. |
 
-Both the plugin and the poller POST job descriptions to job-store without a fit score. job-store calls Anthropic with the resume and the prompt, persists the analysis, returns the score. Neither the plugin nor the poller ever sees the API key.
+Every producer sends postings to job-store without a fit score. job-store calls Anthropic with the resume and its prompt, persists the analysis, and returns the score; nothing else ever holds the API key.
 
 See [`job-board/README.md`](job-board/README.md) for the architecture diagram, configuration, and local-run instructions.
 
 ## How it all works together
 
-Two independent surfaces. Here's how the pieces of each fit, and how a posting flows from discovery to application.
+Here's how the Job Board's pieces fit, how a posting flows from discovery to application, and how the Board relates to the GitHub Actions.
 
 ### The Job Board at runtime
 
-`job-store` is the hub — a Flask + SQLite service that is the single source of truth for the resume, the Anthropic API key, the scoring prompt, and the schema. Two **producers** feed it job descriptions; neither ever holds the key:
+`job-store` is the hub — a Flask + SQLite service that is the single source of truth for the resume, the Anthropic API key, the scoring prompt, and the schema. Its **producers** feed it postings; none of them holds the key:
 
 - **firefox-plugin** — as you browse, extracts the JD from the page and POSTs it.
-- **poller** — on a schedule, walks the `company_targets` table, pulls each company's openings from its ATS (Greenhouse / Ashby / Lever / Workday adapters), filters by title and location, and POSTs the survivors. It's a pure HTTP client of job-store (no DB access).
+- **poller** — on a schedule, walks the `company_targets` table, pulls each company's openings from its ATS (Greenhouse, Ashby, Lever, Workday, Rippling and iCIMS adapters), filters by title and location, and POSTs the survivors. It's a pure HTTP client of job-store (no DB access).
+- **overnight agent** — crawls sources beyond the watch list, prescreens for free on a local LLM, and POSTs only the survivors (capped per run).
+- **job-store-mcp** — an MCP client (e.g. an AI assistant working overnight) submits just a posting URL; job-store fetches the listing from the ATS itself, so what gets scored is the real posting, never text the client wrote.
 
-For each posting that arrives without a `fit_score`, job-store calls Anthropic with the resume + prompt, persists the structured analysis, dedupes by `dedupe_key`, and ranks on read (`fit_score × age_decay × platform_factor`). You triage the ranked inbox at `/` — apply / dismiss / record outcome — and the poller's location and deny filters keep the noise down.
+For each posting that arrives without a `fit_score`, job-store dedupes it by its platform `dedupe_key` (a known posting returns the stored analysis for free, unless the request sets `force`, as the plugin's Re-score button does), calls Anthropic with the resume + prompt, and persists the structured analysis: a fit score, a desirability score when you've described the work you want, and any hard deal-breakers ("gates") with quoted evidence. It allows one scoring call per posting at a time and a bounded number overall. Rank is computed on read: fit blended with desirability, plus any per-company adjustment, decayed by posting age, with a platform factor once there are enough outcomes; a hard gate failure floors it (soft gates, such as role family or a missing required qualification, are shown but don't). You triage the ranked inbox at `/` — each row explains its rank, and you apply, dismiss, or record outcomes (callback, rejection, offer).
 
 ```
-    browse a posting           on a schedule
-         │                          │
-    ┌────▼─────┐              ┌──────▼──────┐
-    │ firefox  │  POST        │   poller    │  POST
-    │ plugin   │  /jobs/score │  (CronJob)  │  /jobs/score
-    └────┬─────┘              └──────┬──────┘
-         │   (no fit_score in body)  │
-         └────────────┬──────────────┘
-                      ▼
-            ┌───────────────────────┐  score  ┌──────────────────┐
-     you ──►│      job-store        │────────►│  api.anthropic   │
-    (inbox  │  Flask + SQLite       │◄────────│  (resume + key   │
-     at /)  │  dedupe · rank · UI   │         │   live here)     │
-            │  serves signed .xpi   │         └──────────────────┘
-            │  at /extension        │
-            └───────────────────────┘
+  browse a posting   on a schedule     overnight          an AI agent
+        │                 │                │                   │
+  ┌─────▼────┐     ┌──────▼─────┐   ┌──────▼─────┐   ┌─────────▼────────┐
+  │ firefox  │     │   poller   │   │ overnight  │   │  job-store-mcp   │
+  │ plugin   │     │ (CronJob)  │   │   agent    │   │ URL only, capped │
+  └─────┬────┘     └──────┬─────┘   └──────┬─────┘   └─────────┬────────┘
+        └─────────────────┴─────────────┬──┴───────────────────┘
+                                        │  POST /jobs/score (no fit_score)
+                                        ▼
+                          ┌───────────────────────┐  score  ┌──────────────────┐
+                   you ──►│      job-store        │────────►│  api.anthropic   │
+                  (inbox  │  Flask + SQLite       │◄────────│  (resume + key   │
+                   at /)  │  dedupe · rank · UI   │         │   live here)     │
+                          │  serves signed .xpi   │         └──────────────────┘
+                          │  at /extension        │
+                          └───────────────────────┘
 ```
 
 The plugin is also **distributed by** the job board: job-store serves a Mozilla-signed `.xpi` at `/extension`, so the inbox shows an "Install Firefox extension" link — no `about:debugging` needed.
@@ -59,19 +64,19 @@ The plugin is also **distributed by** the job board: job-store serves a Mozilla-
 ### Lifecycle: develop → build → deploy → operate
 
 1. **Develop locally.** `flask run` job-store, run `poller.py` against it, load the plugin as a temporary add-on. (See [`job-board/README.md`](job-board/README.md).)
-2. **Build the image.** On backend changes, CI builds `ghcr.io/dev-dull/job-store` and bakes in the current signed plugin `.xpi`.
+2. **Build the images.** On pushes to `main` that touch an image's sources, CI builds that image: `ghcr.io/dev-dull/job-store` (with the signed plugin `.xpi` from the `plugin-latest` release baked in, when that release exists), `ghcr.io/dev-dull/job-store-mcp` and `ghcr.io/dev-dull/candidate-agent`. Markdown, Helm-chart and test-only changes don't rebuild `job-store` or `candidate-agent`; the `job-store-mcp` workflow has no such exclusions, so any change under `job-board/job-store-mcp/`, its README included, rebuilds that image. Images are tagged `:latest` and `:<git sha>`; the `v*` release tags version the GitHub Actions below.
 3. **Sign & distribute the plugin.** Push a `plugin-v*` tag → CI signs the extension via Mozilla AMO (unlisted, no review), publishes the `.xpi` to the floating `plugin-latest` release, and rebuilds the image with it baked in. (See [`job-board/firefox-plugin/README.md`](job-board/firefox-plugin/README.md).)
-4. **Deploy.** The Helm chart runs job-store on Kubernetes: Deployment + Service (single-writer SQLite → one replica, `Recreate`), a PVC for `jobs.db`, the API-key Secret, the resume (from the Secret or git-cloned via an init-container), optional Ingress + TLS, and the poller as a CronJob. (See [`job-board/job-store/helm/README.md`](job-board/job-store/helm/README.md).)
-5. **Operate.** Browse and the plugin scores live; the CronJob polls on its schedule; you triage in the inbox and install the plugin from it.
+4. **Deploy.** The Helm chart runs job-store on Kubernetes: Deployment + Service (single-writer SQLite → one replica, `Recreate`), a PVC for `jobs.db`, the API-key Secret, the resume (from the Secret or git-cloned via an init-container), optional Ingress + TLS, the poller as a CronJob, and optionally the MCP server. (See [`job-board/job-store/helm/README.md`](job-board/job-store/helm/README.md).)
+5. **Operate.** Browse and the plugin scores live; the CronJob polls on its schedule; you triage in the inbox and install the plugin from it. Maintenance scripts (re-scoring, re-gating, cleanup) are described in [`job-board/job-store/README.md`](job-board/job-store/README.md).
 
-### How the two surfaces relate
+### How the Job Board and the Actions relate
 
 Decoupled on purpose:
 
 - **Job Board** (Anthropic / Claude) does *discovery, scoring, triage* — "which open roles are worth my time?"
 - **GitHub Actions** (Google Gemini, below) do *per-application resume tailoring* at commit time, invoked by a separate resume-as-code repo — "make my resume sharp for this one role."
 
-The intended bridge is the inbox's "apply" action: cut a branch in the resume repo from a stored posting, which triggers the Gemini tailoring flow. Until that lands, use either surface on its own.
+The bridge today is `job-board/job-store/branch_high_priority.py`: an operator-run script that cuts a branch in the resume repo for each high-ranking posting, which triggers that repo's tailoring flow, and records the branch on the board. Otherwise, use either surface on its own.
 
 ## GitHub Actions
 ### dev-dull/job-search-automations/gemini-qualified
