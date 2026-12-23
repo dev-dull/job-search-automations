@@ -495,9 +495,16 @@ def _fetch_listing(url):
     def refuse(body, status):
         return None, (jsonify({**body, "scored": False, "fetched": True}), status)
     key = compute_dedupe_key(url)
+    limited = None
     try:
         with _fetch_lock:
-            listing = adapters.fetch_posting(url, key)
+            try:
+                listing = adapters.fetch_posting(url, key)
+            except Exception as err:  # noqa: BLE001 - re-raised below
+                # Record a refusal before the lock is released, or a waiting
+                # submission could ask the same host again first.
+                limited = adapters.note_refusal(err, url)
+                raise
     except adapters.PostingGone as err:
         return refuse({"error": f"the posting isn't listed any more: {err}", "gone": True}, 422)
     except adapters.NotAPostingURL as err:
@@ -519,7 +526,6 @@ def _fetch_listing(url):
         if hasattr(err, "close"):
             err.close()   # an HTTPError holds the response's socket
         app.logger.warning("listing fetch failed for %s: %s", url, err)
-        limited = adapters.note_refusal(err, url)
         if limited:
             host, secs = limited
             what = "rate-limited" if err.code == 429 else "refused"

@@ -69,8 +69,11 @@ def _retry_after(err: urllib.error.HTTPError) -> int | None:
     raw = raw.strip()
     if not raw:
         return None
-    if raw.isdigit():
-        secs = int(raw)
+    if raw.isascii() and raw.isdigit():
+        try:
+            secs = int(raw)
+        except ValueError:   # past the int-string length limit
+            return None
     else:
         try:
             when = email.utils.parsedate_to_datetime(raw)

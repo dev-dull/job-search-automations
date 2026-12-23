@@ -123,6 +123,10 @@ class PacingTest(unittest.TestCase):
         self.assertEqual(_posting.note_refusal(err(429, "1"))[1], 60)
         self.assertEqual(_posting.note_refusal(err(429, "999999"))[1], 24 * 3600)
         self.assertEqual(_posting.note_refusal(err(429, "soon"))[1], _posting.REFUSAL_COOLDOWN_SEC)
+        # Non-ASCII digits and digit strings past int()'s length limit fall
+        # back to the default instead of raising before the cooldown is set.
+        self.assertEqual(_posting.note_refusal(err(429, "\u00b2"))[1], _posting.REFUSAL_COOLDOWN_SEC)
+        self.assertEqual(_posting.note_refusal(err(429, "9" * 5000))[1], _posting.REFUSAL_COOLDOWN_SEC)
         self.assertEqual(_posting.note_refusal(err(403))[1], _posting.REFUSAL_COOLDOWN_SEC)
         for other in (err(500), err(404), TimeoutError("t"), ValueError("v")):
             self.assertIsNone(_posting.note_refusal(other))

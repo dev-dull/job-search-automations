@@ -572,6 +572,26 @@ class JobsApiTest(unittest.TestCase):
         # keyed on the host that answered, not the submitted URL's
         self.assertIn("boards-api.greenhouse.io", _posting._cooldown_until)
 
+    def test_strict_refusal_is_recorded_while_the_fetch_lock_is_held(self):
+        # Otherwise a submission waiting on the lock could ask the host again
+        # before the cooldown exists.
+        import urllib.error
+        import app as app_module
+        self._fake_scorer()
+        held = []
+        real = app_module.adapters.note_refusal
+        def spy(err, url=""):
+            held.append(app_module._fetch_lock.locked())
+            return real(err, url)
+        app_module.adapters.note_refusal = spy
+        self.addCleanup(setattr, app_module.adapters, "note_refusal", real)
+        self._fake_fetcher(error=urllib.error.HTTPError(
+            "https://boards-api.greenhouse.io/v1/boards/acme/jobs/708", 429, "Too Many Requests", {}, None))
+        body = self.client.post("/jobs/score", json={
+            "url": "https://boards.greenhouse.io/acme/jobs/708", "strict": True}).get_json()
+        self.assertTrue(body["rate_limited"])
+        self.assertEqual(held, [True])
+
     def test_strict_submission_of_a_non_posting_url(self):
         import adapters
         self._fake_scorer()
