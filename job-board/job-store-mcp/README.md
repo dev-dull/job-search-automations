@@ -78,8 +78,11 @@ Each new posting makes **one paid scoring call**, so:
   company's board, since it has no per-posting API). If the ATS says the
   posting doesn't exist (404/410, Workday's "removed"), the answer is 422 with
   `gone: true`; if it refuses, rate-limits, times out or returns a page
-  without posting data, the answer is 502 ("try later"). Either way nothing
-  is stored or scored. Stored URLs are fetched
+  without posting data, the answer is 502 ("try later"), naming the ATS's
+  HTTP status. After a 429 or a refusal the job-store holds off that host
+  (an hour, or the host's `Retry-After`), and the tool's error says for how
+  long; submissions to that host fail at once until then, without a request,
+  and give back both allowances. Either way nothing is stored or scored. Stored URLs are fetched
   later by the cleanup sweep, from the job-store's own network, so a token
   holder mustn't be able to pick arbitrary destinations. A careers page that merely
   carries a posting's id is refused (422), so a submission can't occupy a real

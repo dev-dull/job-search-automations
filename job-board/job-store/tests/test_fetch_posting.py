@@ -23,6 +23,11 @@ UUID = "1234abcd-1111-2222-3333-444455556666"
 
 
 class _Resp(io.BytesIO):
+    url = None
+
+    def geturl(self):
+        return self.url
+
     def __enter__(self):
         return self
 
@@ -41,7 +46,9 @@ def _serve(body=None, status=None, error_body=b""):
         if status is not None:
             raise urllib.error.HTTPError(url, status, "err", {}, io.BytesIO(error_body))
         raw = body if isinstance(body, str) else json.dumps(body)
-        return _Resp(raw.encode())
+        resp = _Resp(raw.encode())
+        resp.url = url
+        return resp
     return urlopen, seen
 
 
@@ -76,7 +83,9 @@ class PacingTest(unittest.TestCase):
                     (f"https://jobs.lever.co/acme/{UUID}", {"id": UUID}),
                     (f"https://jobs.ashbyhq.com/acme/{UUID}", {"jobs": [{"id": UUID}]}),
                     (f"https://ats.rippling.com/acme/jobs/{UUID}", "<html></html>"),
-                    ("https://careers-acme.icims.com/jobs/1/x/job", "<html></html>")):
+                    ("https://careers-acme.icims.com/jobs/1/x/job", "<html></html>"),
+                    ("https://acme.wd5.myworkdayjobs.com/External/job/Remote/SRE_R1",
+                     "<html></html>")):
                 urlopen, _ = _serve(body=body)
                 with mock.patch("urllib.request.urlopen", urlopen):
                     try:
@@ -86,7 +95,37 @@ class PacingTest(unittest.TestCase):
         hosts = [u.split("/")[2] for u in paced]
         self.assertEqual(hosts, ["boards-api.greenhouse.io", "api.lever.co",
                                  "api.ashbyhq.com", "ats.rippling.com",
-                                 "careers-acme.icims.com"])
+                                 "careers-acme.icims.com",
+                                 # Workday: the page, then (no JobPosting) CXS
+                                 "acme.wd5.myworkdayjobs.com", "acme.wd5.myworkdayjobs.com"])
+
+    def test_a_refusal_holds_off_its_host(self):
+        clock = {"t": 100.0}
+        now = lambda: clock["t"]
+        _posting._cooldown_until.clear()
+        self.addCleanup(_posting._cooldown_until.clear)
+        err = urllib.error.HTTPError("https://api.example-ats.com/x", 429, "Too Many Requests",
+                                     {"Retry-After": "90"}, None)
+        self.assertEqual(_posting.note_refusal(err, _now=now), ("api.example-ats.com", 90))
+        clock["t"] += 30
+        with self.assertRaises(_posting.CoolingDown) as cm:
+            _posting.pace("https://api.example-ats.com/y", _sleep=lambda s: None, _now=now)
+        self.assertEqual(cm.exception.retry_after, 60)
+        _posting.pace("https://other.example-ats.com/z", _sleep=lambda s: None, _now=now)
+        clock["t"] += 61
+        _posting.pace("https://api.example-ats.com/y", _sleep=lambda s: None, _now=now)
+
+    def test_retry_after_is_bounded_and_other_errors_are_not_refusals(self):
+        def err(code, retry_after=None):
+            hdrs = {"Retry-After": retry_after} if retry_after else {}
+            return urllib.error.HTTPError("https://h.example.com/", code, "x", hdrs, None)
+        self.addCleanup(_posting._cooldown_until.clear)
+        self.assertEqual(_posting.note_refusal(err(429, "1"))[1], 60)
+        self.assertEqual(_posting.note_refusal(err(429, "999999"))[1], 24 * 3600)
+        self.assertEqual(_posting.note_refusal(err(429, "soon"))[1], _posting.REFUSAL_COOLDOWN_SEC)
+        self.assertEqual(_posting.note_refusal(err(403))[1], _posting.REFUSAL_COOLDOWN_SEC)
+        for other in (err(500), err(404), TimeoutError("t"), ValueError("v")):
+            self.assertIsNone(_posting.note_refusal(other))
 
 
 class GreenhouseTest(unittest.TestCase):
@@ -188,14 +227,43 @@ class AshbyTest(unittest.TestCase):
 class WorkdayTest(unittest.TestCase):
     URL = "https://acme.wd5.myworkdayjobs.com/en-US/External/job/Remote/SRE_R123"
 
-    def test_reads_the_detail_endpoint(self):
+    LD = {"@context": "http://schema.org", "@type": "JobPosting",
+          "title": "Senior SRE", "description": "We\u2019re looking for an SRE. " * 10,
+          "datePosted": "2026-12-04", "employmentType": "FULL_TIME",
+          "jobLocation": {"@type": "Place", "address": {
+              "addressLocality": "Austin", "addressRegion": "TX", "addressCountry": "US"}},
+          "hiringOrganization": {"name": "US00 Acme Inc"}}
+
+    def _page(self, ld=None):
+        return (f'<html><head><script type="application/ld+json">{json.dumps(ld or self.LD)}'
+                '</script></head><body>...</body></html>')
+
+    def test_reads_the_public_page_first(self):
+        out, seen = _fetch(self.URL, body=self._page())
+        self.assertEqual(seen, [self.URL])   # one request, no CXS call
+        self.assertEqual((out["title"], out["company"], out["posted_at"], out["location"]),
+                         ("Senior SRE", None, "2026-12-04", "Austin, TX, US"))
+        self.assertTrue(out["description"].startswith("We\u2019re looking for an SRE."))
+
+    def test_page_without_job_posting_falls_back_to_the_detail_endpoint(self):
         detail = {"jobPostingInfo": {"title": "SRE", "jobDescription": "<p>Run it.</p>",
                                      "startDate": "2026-12-02", "location": "Remote"},
                   "hiringOrganization": {"name": "Acme"}}
+        # The fake serves the same body to both requests: JSON has no ld+json block.
         out, seen = _fetch(self.URL, body=detail)
-        self.assertEqual(seen, ["https://acme.wd5.myworkdayjobs.com/wday/cxs/acme/External/job/Remote/SRE_R123"])
+        self.assertEqual(seen, [self.URL, "https://acme.wd5.myworkdayjobs.com/wday/cxs/acme/External/job/Remote/SRE_R123"])
         self.assertEqual((out["title"], out["description"], out["company"], out["posted_at"]),
                          ("SRE", "Run it.", None, "2026-12-02"))   # entity name isn't used
+
+    def test_rate_limited_page_is_not_routed_around(self):
+        for status, body in ((429, b"<html>slow down</html>"), (403, b"<html>blocked</html>")):
+            urlopen, seen = _serve(status=status, error_body=body)
+            with mock.patch("urllib.request.urlopen", urlopen), \
+                    mock.patch.object(_posting, "MIN_INTERVAL_SEC", 0):
+                with self.assertRaises(urllib.error.HTTPError) as cm:
+                    adapters.fetch_posting(self.URL, compute_dedupe_key(self.URL))
+            cm.exception.close()
+            self.assertEqual(seen, [self.URL])   # never the CXS endpoint after a refusal
 
     def test_removed_is_gone_but_rate_limit_is_not(self):
         with self.assertRaises(adapters.PostingGone):

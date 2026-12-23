@@ -11,6 +11,14 @@ This is qualitatively more involved than the other adapters — three reasons:
 2. Pagination: typical page size is 20; need to walk until total is reached.
 3. Detail fetch per posting to get the JD body.
 
+The JD comes from the posting's public page first: it embeds a schema.org
+JobPosting (ld+json), robots.txt allows the career-site pages and the tenants
+publish sitemaps of them. The CXS detail endpoint is only the fallback for a
+page that answers without that block. A 429, or a 403 that isn't Workday's
+"removed" (S22), from either is the host telling us to stop: we never switch
+endpoints to get around it. Workday's detail endpoint has been rate-limited
+for hours at a time (#107) while the pages still answered.
+
 `identifier` shape (built by `app.py:detect_ats()`):
     {"host": "<tenant>.<region>.myworkdayjobs.com",
      "lang": "<lang>",
@@ -50,6 +58,8 @@ _last_detail_at: dict[str, float] = {}
 # host that is refusing us is exactly what the politeness rules forbid.
 DETAIL_MAX_CONSECUTIVE_FAILURES = 3
 _detail_failures: dict[str, int] = {}
+# A posting page is ~25 KB; read at most this much of one.
+PAGE_MAX_BYTES = 2 * 1024 * 1024
 PAGE_SIZE = 20
 # Safety cap. Workday tenants can have hundreds of openings; a runaway scrape
 # would slow each poll cycle significantly. Each page is one HTTP call; each
@@ -81,6 +91,64 @@ def _http_json(url: str, *, method: str = "GET", body: dict | None = None) -> di
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     with urllib.request.urlopen(req, timeout=TIMEOUT_SEC) as resp:
         return json.load(resp)
+
+
+def _http_page(url: str) -> tuple[str, str]:
+    """(html, final URL) of a public posting page. Same honest User-Agent as
+    the CXS calls."""
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "job-store-poller/0.1",
+        "Accept": "text/html",
+    })
+    with urllib.request.urlopen(req, timeout=TIMEOUT_SEC) as resp:
+        body = resp.read(PAGE_MAX_BYTES).decode("utf-8", errors="replace")
+        return body, resp.geturl() or url
+
+
+_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+def _ld_location(loc: Any) -> str:
+    """'City, Region, Country' from a JobPosting jobLocation (one or a list)."""
+    places = loc if isinstance(loc, list) else [loc]
+    out: list[str] = []
+    for place in places:
+        addr = place.get("address") if isinstance(place, dict) else None
+        if not isinstance(addr, dict):
+            continue
+        parts = []
+        for k in ("addressLocality", "addressRegion", "addressCountry"):
+            v = addr.get(k)
+            if isinstance(v, dict):
+                v = v.get("name")
+            if isinstance(v, str) and v.strip() and v.strip() not in parts:
+                parts.append(v.strip())
+        if parts and ", ".join(parts) not in out:
+            out.append(", ".join(parts))
+    return "; ".join(out)
+
+
+def _page_job_posting(url: str, page: str, final_url: str) -> dict[str, Any]:
+    """The page's JobPosting, or {} when it has none or the request was
+    redirected to a different page (a removed posting lands on the site's
+    search page; a different path could be a different posting). Either
+    way the caller asks the CXS endpoint for this exact posting."""
+    if urllib.parse.urlsplit(final_url).path.rstrip("/").lower() != \
+            urllib.parse.urlsplit(url).path.rstrip("/").lower():
+        return {}
+    from ._posting import job_posting_ld
+    ld = job_posting_ld(page)
+    return ld if _strip_html(str(ld.get("description") or "")) else {}
+
+
+def _ld_fields(ld: dict[str, Any]) -> dict[str, Any]:
+    posted = str(ld.get("datePosted") or "")[:10]
+    return {
+        "title": html.unescape(str(ld.get("title") or "")),
+        "description": _strip_html(str(ld.get("description") or "")),
+        "posted_at": posted if _DATE.fullmatch(posted) else None,
+        "location": _ld_location(ld.get("jobLocation")),
+    }
 
 
 def _tenant(host: str) -> str:
@@ -350,11 +418,48 @@ def _space_out(host: str) -> None:
     _last_detail_at[host] = time.monotonic()
 
 
+def _classify(e: Exception) -> str:
+    """'removed' (404/410, or Workday's S22 403), 'refused' (a 429, or any
+    other 403: the host is rate-limiting or refusing us), 'permanent' (other
+    no-retry statuses) or 'transient'. Reads a 403's body, so call it once."""
+    if _posting_removed(e):
+        return "removed"
+    if isinstance(e, urllib.error.HTTPError):
+        if e.code in (403, 429):
+            return "refused"
+        if e.code in _NO_RETRY_STATUS:
+            return "permanent"
+    return "transient"
+
+
+def _poller_get(host: str, fetch):
+    """fetch() spaced from the last call to `host`, for the poller. One retry
+    for a transient failure. A 429 or refusal is not retried: it trips the
+    host's breaker at once, so the rest of the run asks that host nothing
+    (#107: retrying a rate limit only feeds it). A removed posting raises
+    without counting against the host."""
+    for attempt in (1, 2):
+        _space_out(host)
+        try:
+            return fetch()
+        except Exception as e:
+            kind = _classify(e)
+            if kind == "refused":
+                _detail_failures[host] = DETAIL_MAX_CONSECUTIVE_FAILURES
+                raise
+            if attempt == 2 or kind in ("removed", "permanent"):
+                if kind != "removed":
+                    _detail_failures[host] = _detail_failures.get(host, 0) + 1
+                raise
+            time.sleep(DETAIL_RETRY_DELAY_SEC)
+
+
 def fetch_description(job: dict[str, Any]) -> str:
-    """Fetch the JD body for a posting returned by `list_jobs`. Returns ""
-    when the posting carries no detail path; raises when the detail call
-    still fails after one retry (or fails permanently), so the poller can
-    report the cause."""
+    """Fetch the JD body for a posting returned by `list_jobs`: from the
+    posting's public page, or from the CXS detail endpoint when the page has
+    no JobPosting block. Returns "" when the posting carries no detail path;
+    raises when the fetch still fails after one retry, fails permanently, or
+    the host rate-limits or refuses us, so the poller can report the cause."""
     host = job.get("_host")
     site = job.get("_site")
     ext = job.get("_external_path")
@@ -369,23 +474,14 @@ def fetch_description(job: dict[str, Any]) -> str:
     if _detail_failures.get(host, 0) >= DETAIL_MAX_CONSECUTIVE_FAILURES:
         raise RuntimeError(
             f"skipped: {DETAIL_MAX_CONSECUTIVE_FAILURES} detail fetches in a row "
-            f"failed on {host} this run")
-    url = _detail_url(host, site, ext)
-    for attempt in (1, 2):
-        _space_out(host)
-        try:
-            detail = _http_json(url, method="GET")
-            break
-        except Exception as e:
-            permanent = (isinstance(e, urllib.error.HTTPError)
-                         and e.code in _NO_RETRY_STATUS)
-            if attempt == 2 or permanent:
-                # A removed posting is not the host refusing us: don't charge
-                # the breaker for it.
-                if not _posting_removed(e):
-                    _detail_failures[host] = _detail_failures.get(host, 0) + 1
-                raise
-            time.sleep(DETAIL_RETRY_DELAY_SEC)
+            f"failed, or the host rate-limited or refused us, on {host} this run")
+    page_url = job.get("url") or _public_job_url(host, None, site, ext)
+    page, final_url = _poller_get(host, lambda: _http_page(page_url))
+    ld = _page_job_posting(page_url, page, final_url)
+    if ld:
+        _detail_failures[host] = 0
+        return _ld_fields(ld)["description"]
+    detail = _poller_get(host, lambda: _http_json(_detail_url(host, site, ext), method="GET"))
     # Reset the breaker only for a well-formed response; a malformed one is a
     # failure of the host, not a success that should erase counted failures.
     if not isinstance(detail, dict):
@@ -402,32 +498,48 @@ def fetch_description(job: dict[str, Any]) -> str:
 # ---------------------------------------------------------------------------
 
 def fetch_posting(url: str) -> dict[str, Any]:
-    """The posting at a public Workday URL, from the CXS detail endpoint: one
-    request, spaced from the last call to the same host. No retry and no
-    circuit breaker (those are per poller run; this runs in the long-lived
-    job-store): a refusal or rate limit is raised and the submitter can try
-    later. Raises PostingGone on 404 or Workday's 'removed' 403 (S22)."""
-    from ._posting import NotAPostingURL, PostingGone, posting
+    """The posting at a public Workday URL: from the page's JobPosting block,
+    or from the CXS detail endpoint when the page has none (two requests,
+    spaced). No retry and no circuit breaker (those are per poller run; this
+    runs in the long-lived job-store): a refusal or rate limit is raised, the
+    job-store holds off that host for a while, and the submitter can try
+    later. A 429 or refusal on the page is never followed by a CXS call.
+    Raises PostingGone on 404/410 or Workday's 'removed' 403 (S22)."""
+    from ._posting import NotAPostingURL, PostingGone, pace, posting
 
     try:
         host, site, ext = parse_public_url(url)
     except ValueError as err:
         raise NotAPostingURL(str(err)) from None
-    _space_out((urllib.parse.urlsplit(url).hostname or host).lower())
-    try:
-        detail = _http_json(_detail_url(host, site, ext), method="GET")
-    except Exception as err:
+
+    def gone_or_raise(err):
         if _posting_removed(err):
             raise PostingGone("Workday says this posting was removed") from None
-        raise
+        raise err
+
+    pace(url)
+    try:
+        page, final_url = _http_page(url)
+    except Exception as err:
+        gone_or_raise(err)
+    ld = _page_job_posting(url, page, final_url)
+    if ld:
+        # No company: Workday's hiringOrganization is the legal entity
+        # ("2100 Acme USA"), not the name people use; the scorer's
+        # job_company_name fills it in, as for Lever and Ashby.
+        return posting(url=url, **_ld_fields(ld))
+
+    detail_url = _detail_url(host, site, ext)
+    pace(detail_url)
+    try:
+        detail = _http_json(detail_url, method="GET")
+    except Exception as err:
+        gone_or_raise(err)
     info = detail.get("jobPostingInfo") if isinstance(detail, dict) else None
     if not isinstance(info, dict) or not info:
         raise ValueError(f"unexpected detail response from {host}")
     start = info.get("startDate")
     posted_at = start[:10] if isinstance(start, str) and len(start) >= 10 and start[4] == "-" else None
-    # No company: Workday's hiringOrganization is the legal entity
-    # ("2100 Acme USA"), not the name people use; the scorer's
-    # job_company_name fills it in, as for Lever and Ashby.
     return posting(
         url=url,
         title=info.get("title"),
