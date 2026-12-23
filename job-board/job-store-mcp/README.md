@@ -75,7 +75,8 @@ Each new posting makes **one paid scoring call**, so:
   URLs (a company's own careers page, LinkedIn, Taleo, job aggregators) are
   refused (422); add those through the inbox plugin. The job-store makes one
   request to the ATS per new submission (Ashby: one request for the
-  company's board, since it has no per-posting API). If the ATS says the
+  company's board, since it has no per-posting API; Workday: a second, to its
+  CXS API, only when the posting's page carries no posting data). If the ATS says the
   posting doesn't exist (404/410, Workday's "removed"), the answer is 422 with
   `gone: true`; if it refuses, rate-limits, times out or returns a page
   without posting data, the answer is 502 ("try later"), naming the ATS's

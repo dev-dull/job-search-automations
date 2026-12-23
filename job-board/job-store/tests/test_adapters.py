@@ -261,6 +261,22 @@ class WorkdayFetchDescriptionTest(unittest.TestCase):
             workday.fetch_description(dict(self.JOB))
         cxs.assert_called_once()
 
+    def test_page_redirected_to_another_tenant_falls_back_to_cxs(self):
+        # Same path on another host is another tenant's posting: not ours.
+        with mock.patch.object(workday, "_http_page", side_effect=lambda u: (
+                _ld_page(), u.replace("acme.wd1", "other.wd1"))), \
+             mock.patch.object(workday, "_http_json", return_value=self.BODY) as cxs:
+            self.assertEqual(workday.fetch_description(dict(self.JOB)), "x" * 300)
+        cxs.assert_called_once()
+
+    def test_a_stopped_host_is_not_listed_again_this_run(self):
+        workday._detail_failures["acme.wd1.myworkdayjobs.com"] = \
+            workday.DETAIL_MAX_CONSECUTIVE_FAILURES
+        with mock.patch.object(workday, "_http_json") as cxs:
+            with self.assertRaisesRegex(RuntimeError, "earlier this run"):
+                workday.list_jobs({"host": "acme.wd1.myworkdayjobs.com", "site": "Other"})
+        cxs.assert_not_called()
+
     def test_rate_limit_is_not_retried_and_stops_the_host(self):
         for limited in (_http_error(429), _http_error(403, b"<html>blocked</html>")):
             workday._detail_failures.clear()

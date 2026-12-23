@@ -128,6 +128,12 @@ class PacingTest(unittest.TestCase):
         self.assertEqual(_posting.note_refusal(err(429, "\u00b2"))[1], _posting.REFUSAL_COOLDOWN_SEC)
         self.assertEqual(_posting.note_refusal(err(429, "9" * 5000))[1], _posting.REFUSAL_COOLDOWN_SEC)
         self.assertEqual(_posting.note_refusal(err(403))[1], _posting.REFUSAL_COOLDOWN_SEC)
+        # After a redirect, the host that was asked is held off as well as
+        # the one that answered.
+        _posting._cooldown_until.clear()
+        moved = urllib.error.HTTPError("https://elsewhere.example.com/", 429, "x", {}, None)
+        _posting.note_refusal(moved, "https://asked.example.com/job/1")
+        self.assertEqual(set(_posting._cooldown_until), {"elsewhere.example.com", "asked.example.com"})
         for other in (err(500), err(404), TimeoutError("t"), ValueError("v")):
             self.assertIsNone(_posting.note_refusal(other))
 

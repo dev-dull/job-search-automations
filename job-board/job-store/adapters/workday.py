@@ -133,9 +133,10 @@ def _page_job_posting(url: str, page: str, final_url: str) -> dict[str, Any]:
     redirected to a different page (a removed posting lands on the site's
     search page; a different path could be a different posting). Either
     way the caller asks the CXS endpoint for this exact posting."""
-    if urllib.parse.urlsplit(final_url).path.rstrip("/").lower() != \
-            urllib.parse.urlsplit(url).path.rstrip("/").lower():
-        return {}
+    want, got = urllib.parse.urlsplit(url), urllib.parse.urlsplit(final_url)
+    if got.netloc.lower() != want.netloc.lower() or \
+            got.path.rstrip("/").lower() != want.path.rstrip("/").lower():
+        return {}  # another host is another tenant, so another posting
     from ._posting import job_posting_ld
     ld = job_posting_ld(page)
     return ld if _strip_html(str(ld.get("description") or "")) else {}
@@ -330,6 +331,12 @@ def list_jobs(identifier: dict[str, Any]) -> list[dict[str, Any]]:
     lang = (identifier or {}).get("lang")
     if not host or not site:
         raise ValueError("workday identifier missing required 'host' / 'site' keys")
+
+    if _detail_failures.get(host, 0) >= DETAIL_MAX_CONSECUTIVE_FAILURES:
+        # Another watched company on this host already tripped the breaker
+        # (or was rate-limited) this run: don't list it either.
+        raise RuntimeError(f"skipped: {host} rate-limited or refused us, or kept "
+                           "failing, earlier this run")
 
     tenant = _tenant(host)
     list_url = f"https://{host}/wday/cxs/{tenant}/{urllib.parse.quote(site, safe='')}/jobs"

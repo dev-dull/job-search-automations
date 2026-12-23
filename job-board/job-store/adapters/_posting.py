@@ -95,9 +95,12 @@ def note_refusal(err: BaseException, fallback_url: str = "", *,
         return None
     host = _host(err.geturl() or "") or _host(fallback_url)
     secs = _retry_after(err) or REFUSAL_COOLDOWN_SEC
+    # The requested host too: after a redirect the answer came from another
+    # host, and a cooldown only there would let the next request go out.
+    hosts = {host, _host(fallback_url)} - {""}
     with _pace_lock:
-        _cooldown_until[host] = max(_cooldown_until.get(host, float("-inf")),
-                                    _now() + secs)
+        for h in hosts:
+            _cooldown_until[h] = max(_cooldown_until.get(h, float("-inf")), _now() + secs)
     return host, secs
 
 
