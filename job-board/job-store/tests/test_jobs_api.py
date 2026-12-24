@@ -56,6 +56,9 @@ class JobsApiTest(unittest.TestCase):
     def setUp(self):
         db.DB_PATH = Path(tempfile.mkdtemp()) / "api-test.db"
         db.init_db()
+        from adapters import _posting
+        _posting._cooldown_until.clear()
+        self.addCleanup(_posting._cooldown_until.clear)
 
     def _jobs(self, query=""):
         resp = self.client.get("/jobs" + query)
@@ -510,6 +513,85 @@ class JobsApiTest(unittest.TestCase):
         self._fake_fetcher()
         resp = self.client.post("/jobs/score", json={"url": url, "strict": True})
         self.assertEqual(resp.status_code, 200)
+
+    def test_strict_fetch_failure_says_what_the_ats_answered(self):
+        import urllib.error
+        self._fake_scorer()
+        url = "https://boards.greenhouse.io/acme/jobs/705"
+        cases = [
+            (urllib.error.HTTPError(url, 503, "Service Unavailable", {}, None),
+             "HTTP 503 Service Unavailable"),
+            (ValueError("the page carried no JobPosting data"),
+             "ValueError: the page carried no JobPosting data"),
+        ]
+        for err, text in cases:
+            self._fake_fetcher(error=err)
+            body = self.client.post("/jobs/score", json={"url": url, "strict": True}).get_json()
+            self.assertIn(text, body["error"])
+            self.assertNotIn("rate_limited", body)
+            self.assertIs(body["fetched"], True)
+
+    def test_strict_rate_limit_is_reported_and_the_host_held_off(self):
+        import io
+        import urllib.error
+        from unittest import mock
+        calls = self._fake_scorer()
+        url = "https://acme.wd5.myworkdayjobs.com/en-US/External/job/Remote/SRE_R705"
+        requested = []
+
+        def urlopen(req, timeout=None):
+            requested.append(req.full_url)
+            raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests",
+                                         {"Retry-After": "120"}, io.BytesIO(b"<html>slow down</html>"))
+        with mock.patch("urllib.request.urlopen", urlopen), \
+                mock.patch("adapters.workday._open_page", urlopen):
+            first = self.client.post("/jobs/score", json={"url": url, "strict": True})
+            other = url.replace("R705", "R706")
+            second = self.client.post("/jobs/score", json={"url": other, "strict": True})
+        self.assertEqual((first.status_code, second.status_code), (502, 502))
+        one, two = first.get_json(), second.get_json()
+        self.assertIn("HTTP 429 Too Many Requests", one["error"])
+        self.assertEqual((one["rate_limited"], one["retry_after"], one["fetched"]), (True, 120, True))
+        # The page said 429: the CXS endpoint was not tried instead.
+        self.assertEqual(requested, [url])
+        # The second posting on that host is refused without a request.
+        self.assertEqual((two["rate_limited"], two["fetched"], two["scored"]), (True, False, False))
+        self.assertLessEqual(two["retry_after"], 120)
+        self.assertIn("acme.wd5.myworkdayjobs.com", two["error"])
+        self.assertEqual(calls, [])
+
+    def test_strict_refusal_without_retry_after_holds_off_an_hour(self):
+        import urllib.error
+        from adapters import _posting
+        self._fake_scorer()
+        url = "https://boards.greenhouse.io/acme/jobs/707"
+        self._fake_fetcher(error=urllib.error.HTTPError(
+            "https://boards-api.greenhouse.io/v1/boards/acme/jobs/707", 403, "Forbidden", {}, None))
+        body = self.client.post("/jobs/score", json={"url": url, "strict": True}).get_json()
+        self.assertEqual((body["rate_limited"], body["retry_after"]), (True, _posting.REFUSAL_COOLDOWN_SEC))
+        self.assertIn("refused", body["error"])
+        # keyed on the host that answered, not the submitted URL's
+        self.assertIn("boards-api.greenhouse.io", _posting._cooldown_until)
+
+    def test_strict_refusal_is_recorded_while_the_fetch_lock_is_held(self):
+        # Otherwise a submission waiting on the lock could ask the host again
+        # before the cooldown exists.
+        import urllib.error
+        import app as app_module
+        self._fake_scorer()
+        held = []
+        real = app_module.adapters.note_refusal
+        def spy(err, url=""):
+            held.append(app_module._fetch_lock.locked())
+            return real(err, url)
+        app_module.adapters.note_refusal = spy
+        self.addCleanup(setattr, app_module.adapters, "note_refusal", real)
+        self._fake_fetcher(error=urllib.error.HTTPError(
+            "https://boards-api.greenhouse.io/v1/boards/acme/jobs/708", 429, "Too Many Requests", {}, None))
+        body = self.client.post("/jobs/score", json={
+            "url": "https://boards.greenhouse.io/acme/jobs/708", "strict": True}).get_json()
+        self.assertTrue(body["rate_limited"])
+        self.assertEqual(held, [True])
 
     def test_strict_submission_of_a_non_posting_url(self):
         import adapters

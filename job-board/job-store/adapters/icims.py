@@ -22,11 +22,12 @@ instead of becoming targets that never work.
 from __future__ import annotations
 
 import html as html_mod
-import json
 import re
 import urllib.parse
 import urllib.request
 from typing import Any
+
+from ._posting import job_posting_ld  # noqa: F401  (shared; also used here)
 
 
 SEARCH_URL = "https://{tenant}.icims.com/jobs/search?ss=1&in_iframe=1&pr={page}"
@@ -40,8 +41,6 @@ _ROW_SPLIT = re.compile(r'class="iCIMS_JobCardItem"')
 _JOB_LINK = re.compile(r'href="[^"]*?/jobs/(\d+)/([^/"?]+)/job[^"]*"')
 _ANCHOR_TITLE = re.compile(r'title="\d+\s*-\s*([^"]+)"')
 _LOCATION = re.compile(r'Job Locations</span>\s*<span[^>]*>\s*([^<]*)<', re.S)
-_LD_JSON = re.compile(
-    r'<script[^>]*type="application/ld\+json"[^>]*>(.*?)</script>', re.S | re.I)
 
 
 def _strip_html(s: str) -> str:
@@ -82,20 +81,6 @@ def parse_listing(page_html: str, tenant: str) -> list[dict[str, Any]]:
             "location": html_mod.unescape(loc.group(1)).strip() if loc else "",
         })
     return out
-
-
-def job_posting_ld(page_html: str) -> dict[str, Any]:
-    """The schema.org JobPosting object from a page's ld+json blocks, or {}."""
-    for block in _LD_JSON.findall(page_html or ""):
-        try:
-            data = json.loads(block)
-        except ValueError:
-            continue
-        for item in data if isinstance(data, list) else [data]:
-            t = item.get("@type")
-            if (isinstance(t, list) and "JobPosting" in t) or t == "JobPosting":
-                return item
-    return {}
 
 
 def verify_tenant(tenant: str) -> bool:

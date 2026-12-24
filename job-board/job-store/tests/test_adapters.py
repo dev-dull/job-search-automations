@@ -8,10 +8,12 @@ These tests mock the network layer (`_http_json`) so they make no real HTTP
 calls and need no credentials.
 """
 
+import io
 import os
 import sys
 import unittest
 import urllib.error
+import urllib.request
 from unittest import mock
 
 # Make the job-store package root importable when the test is run directly
@@ -98,6 +100,24 @@ class WorkdayPaginationTest(unittest.TestCase):
 
 
 
+# setUp below replaces _http_page; these tests need the real one.
+_REAL_HTTP_PAGE = workday._http_page
+
+
+def _ld_page(description="Run the platform. " * 20, **extra):
+    import json
+    ld = {"@context": "http://schema.org", "@type": "JobPosting",
+          "title": "Engineer", "description": description,
+          "datePosted": "2026-12-04", **extra}
+    return f'<html><script type="application/ld+json">{json.dumps(ld)}</script></html>'
+
+
+def _http_error(code, body=b"", headers=None):
+    import io
+    return urllib.error.HTTPError("https://acme.wd1.myworkdayjobs.com/x", code, "err",
+                                  headers or {}, io.BytesIO(body))
+
+
 class WorkdayFetchDescriptionTest(unittest.TestCase):
     """Detail fetches are spaced out per host; a transient failure is retried
     once; a persistent or permanent one RAISES so the poller records the real
@@ -110,6 +130,18 @@ class WorkdayFetchDescriptionTest(unittest.TestCase):
     def setUp(self):
         workday._last_detail_at.clear()
         workday._detail_failures.clear()
+        # By default the public page answers without a JobPosting block, so
+        # these tests exercise the CXS fallback as before. Spacing is tested
+        # on its own below; elsewhere it would add a sleep between the page
+        # and the CXS call.
+        for p in (mock.patch.object(workday, "_http_page", side_effect=self._no_ld_page),
+                  mock.patch.object(workday, "DETAIL_MIN_INTERVAL_SEC", 0)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    @staticmethod
+    def _no_ld_page(url):
+        return "<html><body>Careers</body></html>", url
 
     def test_transient_failure_is_retried(self):
         with mock.patch.object(workday, "_http_json",
@@ -188,14 +220,14 @@ class WorkdayFetchDescriptionTest(unittest.TestCase):
                     workday.fetch_description(dict(self.JOB))
         self.assertEqual(workday._detail_failures.get(self.JOB["_host"], 0), 0)
 
-        # "S22" appearing elsewhere in a refusal page is not the removal code.
-        refused = [err403(b"<html>Access denied (ref S22)</html>") for _ in range(n)]
+        # "S22" appearing elsewhere in a refusal page is not the removal code,
+        # and a refusal stops the host at once (#107).
+        refused = [err403(b"<html>Access denied (ref S22)</html>")]
         with mock.patch.object(workday, "_http_json", side_effect=refused), \
              mock.patch.object(workday.time, "sleep"):
-            for _ in range(n):
-                with self.assertRaises(urllib.error.HTTPError):
-                    workday.fetch_description(dict(self.JOB))
-            with self.assertRaisesRegex(RuntimeError, "in a row"):
+            with self.assertRaises(urllib.error.HTTPError):
+                workday.fetch_description(dict(self.JOB))
+            with self.assertRaisesRegex(RuntimeError, "rate-limited or refused"):
                 workday.fetch_description(dict(self.JOB))
 
     def test_malformed_response_counts_and_does_not_reset(self):
@@ -211,16 +243,131 @@ class WorkdayFetchDescriptionTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "in a row"):
                 workday.fetch_description(dict(self.JOB))
 
+    def test_public_page_first_and_no_cxs_call(self):
+        with mock.patch.object(workday, "_http_page",
+                               side_effect=lambda u: (_ld_page(), u)) as page, \
+             mock.patch.object(workday, "_http_json") as cxs:
+            desc = workday.fetch_description(dict(self.JOB))
+        self.assertTrue(desc.startswith("Run the platform."))
+        page.assert_called_once_with(
+            "https://acme.wd1.myworkdayjobs.com/External/job/Remote/Engineer_JR1")
+        cxs.assert_not_called()
+
+    def test_listing_url_is_used_for_the_page(self):
+        job = dict(self.JOB, url="https://acme.wd1.myworkdayjobs.com/en-US/External/job/Remote/Engineer_JR1")
+        with mock.patch.object(workday, "_http_page",
+                               side_effect=lambda u: (_ld_page(), u)) as page:
+            workday.fetch_description(job)
+        page.assert_called_once_with(job["url"])
+
+    def test_redirected_page_falls_back_to_cxs(self):
+        with mock.patch.object(workday, "_http_page", side_effect=lambda u: (
+                _ld_page(), "https://acme.wd1.myworkdayjobs.com/External")), \
+             mock.patch.object(workday, "_http_json", return_value=self.BODY) as cxs:
+            workday.fetch_description(dict(self.JOB))
+        cxs.assert_called_once()
+
+    def test_page_redirected_to_another_tenant_falls_back_to_cxs(self):
+        # Same path on another host is another tenant's posting: not ours.
+        with mock.patch.object(workday, "_http_page", side_effect=lambda u: (
+                _ld_page(), u.replace("acme.wd1", "other.wd1"))), \
+             mock.patch.object(workday, "_http_json", return_value=self.BODY) as cxs:
+            self.assertEqual(workday.fetch_description(dict(self.JOB)), "x" * 300)
+        cxs.assert_called_once()
+
+    def test_a_stopped_host_is_not_listed_again_this_run(self):
+        workday._detail_failures["acme.wd1.myworkdayjobs.com"] = \
+            workday.DETAIL_MAX_CONSECUTIVE_FAILURES
+        with mock.patch.object(workday, "_http_json") as cxs:
+            with self.assertRaisesRegex(RuntimeError, "earlier this run"):
+                workday.list_jobs({"host": "acme.wd1.myworkdayjobs.com", "site": "Other"})
+        cxs.assert_not_called()
+
+    def test_a_refused_listing_stops_the_host(self):
+        with mock.patch.object(workday, "_http_json", side_effect=_http_error(429)):
+            with self.assertRaises(urllib.error.HTTPError):
+                workday.list_jobs({"host": "acme.wd1.myworkdayjobs.com", "site": "External"})
+        with mock.patch.object(workday, "_http_json") as cxs:
+            with self.assertRaisesRegex(RuntimeError, "earlier this run"):
+                workday.list_jobs({"host": "acme.wd1.myworkdayjobs.com", "site": "Other"})
+        cxs.assert_not_called()
+
+    def test_page_redirects_are_followed_only_on_the_same_host_over_https(self):
+        handler = workday._SameHostRedirects()
+        req = urllib.request.Request("https://acme.wd1.myworkdayjobs.com/External/job/X")
+        for elsewhere in ("https://other.wd1.myworkdayjobs.com/External/job/X",
+                          "http://acme.wd1.myworkdayjobs.com/External/job/X",
+                          "https://acme.wd1.myworkdayjobs.com:8443/External/job/X",
+                          "https://acme.wd1.myworkdayjobs.com:bad/External/job/X"):
+            fp = io.BytesIO()
+            with self.assertRaises(workday._OffHostRedirect):
+                handler.redirect_request(req, fp, 302, "Found", {}, elsewhere)
+            self.assertTrue(fp.closed)
+        ok = handler.redirect_request(req, io.BytesIO(), 302, "Found", {},
+                                      "https://acme.wd1.myworkdayjobs.com/External")
+        self.assertEqual(ok.full_url, "https://acme.wd1.myworkdayjobs.com/External")
+
+    def test_off_host_redirect_or_missing_page_reads_as_no_page_data(self):
+        url = "https://acme.wd1.myworkdayjobs.com/External/job/X"
+        for raised in (workday._OffHostRedirect("https://elsewhere.example.com/"),
+                       _http_error(404), _http_error(410)):
+            with mock.patch.object(workday, "_open_page", side_effect=raised):
+                self.assertEqual(_REAL_HTTP_PAGE(url), ("", url))
+        with mock.patch.object(workday, "_open_page", side_effect=_http_error(429)):
+            with self.assertRaises(urllib.error.HTTPError):
+                _REAL_HTTP_PAGE(url)
+
+    def test_liveness_check_does_not_ask_a_held_off_host(self):
+        from adapters import _posting
+        _posting._cooldown_until["acme.wd1.myworkdayjobs.com"] = float("inf")
+        self.addCleanup(_posting._cooldown_until.clear)
+        with mock.patch.object(workday, "_http_json") as cxs:
+            self.assertIsNone(workday.posting_dead(
+                "https://acme.wd1.myworkdayjobs.com/External/job/Remote/Engineer_JR1"))
+        cxs.assert_not_called()
+
+    def test_rate_limit_is_not_retried_and_stops_the_host(self):
+        for limited in (_http_error(429), _http_error(403, b"<html>blocked</html>")):
+            workday._detail_failures.clear()
+            with mock.patch.object(workday, "_http_page", side_effect=limited) as page, \
+                 mock.patch.object(workday, "_http_json") as cxs, \
+                 mock.patch.object(workday.time, "sleep") as sleep:
+                with self.assertRaises(urllib.error.HTTPError):
+                    workday.fetch_description(dict(self.JOB))
+                with self.assertRaisesRegex(RuntimeError, "rate-limited or refused"):
+                    workday.fetch_description(dict(self.JOB))
+            self.assertEqual(page.call_count, 1)   # no retry, nothing after
+            cxs.assert_not_called()                # and never the other endpoint
+            sleep.assert_not_called()
+
+    def test_cxs_rate_limit_also_stops_the_host(self):
+        with mock.patch.object(workday, "_http_json", side_effect=_http_error(429)) as cxs:
+            with self.assertRaises(urllib.error.HTTPError):
+                workday.fetch_description(dict(self.JOB))
+            with self.assertRaises(RuntimeError):
+                workday.fetch_description(dict(self.JOB))
+        self.assertEqual(cxs.call_count, 1)
+
+    def test_removed_page_does_not_count(self):
+        with mock.patch.object(workday, "_http_page", side_effect=_http_error(404)), \
+             mock.patch.object(workday, "_http_json") as cxs:
+            with self.assertRaises(urllib.error.HTTPError):
+                workday.fetch_description(dict(self.JOB))
+        cxs.assert_not_called()
+        self.assertEqual(workday._detail_failures.get(self.JOB["_host"], 0), 0)
+
     def test_back_to_back_calls_to_one_host_are_spaced(self):
         other = dict(self.JOB, _host="other.wd5.myworkdayjobs.com")
         with mock.patch.object(workday, "_http_json", return_value=self.BODY), \
+             mock.patch.object(workday, "DETAIL_MIN_INTERVAL_SEC", 1.0), \
+             mock.patch.object(workday, "_http_page", side_effect=lambda u: (_ld_page(), u)), \
              mock.patch.object(workday.time, "monotonic", return_value=100.0), \
              mock.patch.object(workday.time, "sleep") as sleep:
             workday.fetch_description(dict(self.JOB))
             workday.fetch_description(other)          # different host: no wait
             sleep.assert_not_called()
             workday.fetch_description(dict(self.JOB))  # same host, no time passed
-        sleep.assert_called_once_with(workday.DETAIL_MIN_INTERVAL_SEC)
+        sleep.assert_called_once_with(1.0)
 
 
 if __name__ == "__main__":

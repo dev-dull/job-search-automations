@@ -13,6 +13,7 @@ the ranked list at /.
 import json
 import re
 import threading
+import urllib.error
 import urllib.parse
 from datetime import datetime, date, timedelta, timezone
 
@@ -468,18 +469,42 @@ def _fetched_identity_matches(url, key, listing):
     return key == fetched
 
 
+def _minutes(secs):
+    mins = max(1, round(secs / 60))
+    return f"{mins} minute{'s' if mins != 1 else ''}"
+
+
+def _fetch_failure(err):
+    """What went wrong, short enough for an error message: the HTTP status
+    when there is one, else the exception and its (bounded) text."""
+    if isinstance(err, urllib.error.HTTPError):
+        return f"HTTP {err.code} {err.reason}".strip()
+    text = str(err).strip()
+    if len(text) > 160:
+        text = text[:157] + "..."
+    return f"{type(err).__name__}: {text}" if text else type(err).__name__
+
+
 def _fetch_listing(url):
     """(listing, None) with the posting read from its ATS, or (None, response)
-    refusing the submission. Every refusal says scored: false and fetched:
-    true (the ATS was asked). Only 'gone' or 'not a posting URL' is final
+    refusing the submission. Every refusal says scored: false, and fetched
+    says whether the ATS was asked (not for a malformed URL or a host the
+    job-store is holding off after a rate limit). Only 'gone' or 'not a posting URL' is final
     (422); anything else is 502: the ATS didn't answer usefully this time, so
     try later."""
     def refuse(body, status):
         return None, (jsonify({**body, "scored": False, "fetched": True}), status)
     key = compute_dedupe_key(url)
+    limited = None
     try:
         with _fetch_lock:
-            listing = adapters.fetch_posting(url, key)
+            try:
+                listing = adapters.fetch_posting(url, key)
+            except Exception as err:  # noqa: BLE001 - re-raised below
+                # Record a refusal before the lock is released, or a waiting
+                # submission could ask the same host again first.
+                limited = adapters.note_refusal(err, url)
+                raise
     except adapters.PostingGone as err:
         return refuse({"error": f"the posting isn't listed any more: {err}", "gone": True}, 422)
     except adapters.NotAPostingURL as err:
@@ -487,12 +512,30 @@ def _fetch_listing(url):
         # fetched, so the MCP server can give back its hourly slot too.
         return None, (jsonify({"error": f"{err}; submit the posting's own page URL",
                                "scored": False, "fetched": False}), 422)
+    except adapters.CoolingDown as err:
+        # No request was made: this host rate-limited or refused an earlier
+        # fetch and the job-store is holding off (fetched: false, so the MCP
+        # server gives back its hourly slot too).
+        return None, (jsonify({
+            "error": f"not asking {err.host} yet: it rate-limited or refused the "
+                     f"job-store's last request; try again in about "
+                     f"{_minutes(err.retry_after)}",
+            "rate_limited": True, "retry_after": err.retry_after,
+            "scored": False, "fetched": False}), 502)
     except Exception as err:  # noqa: BLE001 - any fetch failure is "try later"
         if hasattr(err, "close"):
             err.close()   # an HTTPError holds the response's socket
         app.logger.warning("listing fetch failed for %s: %s", url, err)
+        if limited:
+            host, secs = limited
+            what = "rate-limited" if err.code == 429 else "refused"
+            return refuse({
+                "error": f"{host} {what} the job-store (HTTP {err.code} {err.reason}); "
+                         f"it won't be asked again for about {_minutes(secs)}, and "
+                         "limits like this can last hours",
+                "rate_limited": True, "retry_after": secs}, 502)
         return refuse({"error": "couldn't read the listing from the ATS "
-                                f"({type(err).__name__}); try again later"}, 502)
+                                f"({_fetch_failure(err)}); try again later"}, 502)
     if not _fetched_identity_matches(url, key, listing):
         return refuse({"error": "this URL names two different postings (its path and "
                                 "a query parameter disagree); submit the posting's "
@@ -1124,6 +1167,8 @@ def is_url_dead(url):
     import urllib.request
     if not url or url.startswith("manual-paste"):
         return False
+    if adapters.cooling_down(url):
+        return False  # the host refused us lately: don't ask, keep the posting
     # SPA ATSes serve HTTP 200 shells for removed (even nonexistent) postings,
     # so a status check on the public page can never find them dead (#65).
     # Ask the platform's JSON API instead; None (undeterminable) stays alive.

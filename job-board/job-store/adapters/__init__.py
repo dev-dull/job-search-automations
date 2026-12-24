@@ -21,7 +21,8 @@ ADAPTERS = {
     "workday": workday,
 }
 
-from ._posting import NotAPostingURL, PostingGone  # noqa: E402,F401  (re-exported)
+from ._posting import (CoolingDown, NotAPostingURL, PostingGone,  # noqa: E402,F401  (re-exported)
+                       cooling_down, note_refusal)
 
 # Dedupe-key prefix -> the adapter that can fetch one posting by URL. Taleo
 # and LinkedIn are recognised platforms with no fetcher (LinkedIn's terms and
