@@ -103,7 +103,12 @@ class _SameHostRedirects(urllib.request.HTTPRedirectHandler):
     holding off, or leave the ATS a strict submission was admitted for."""
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         old, new = urllib.parse.urlsplit(req.full_url), urllib.parse.urlsplit(newurl)
-        if new.scheme != "https" or (new.hostname or "").lower() != (old.hostname or "").lower():
+        try:
+            port_ok = (new.port or 443) == (old.port or 443)
+        except ValueError:   # a malformed port
+            port_ok = False
+        if new.scheme != "https" or not port_ok or \
+                (new.hostname or "").lower() != (old.hostname or "").lower():
             fp.close()
             raise _OffHostRedirect(newurl)
         return super().redirect_request(req, fp, code, msg, headers, newurl)

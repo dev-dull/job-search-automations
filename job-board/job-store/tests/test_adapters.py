@@ -296,7 +296,9 @@ class WorkdayFetchDescriptionTest(unittest.TestCase):
         handler = workday._SameHostRedirects()
         req = urllib.request.Request("https://acme.wd1.myworkdayjobs.com/External/job/X")
         for elsewhere in ("https://other.wd1.myworkdayjobs.com/External/job/X",
-                          "http://acme.wd1.myworkdayjobs.com/External/job/X"):
+                          "http://acme.wd1.myworkdayjobs.com/External/job/X",
+                          "https://acme.wd1.myworkdayjobs.com:8443/External/job/X",
+                          "https://acme.wd1.myworkdayjobs.com:bad/External/job/X"):
             fp = io.BytesIO()
             with self.assertRaises(workday._OffHostRedirect):
                 handler.redirect_request(req, fp, 302, "Found", {}, elsewhere)
