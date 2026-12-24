@@ -53,6 +53,9 @@ def posting_dead(public_url: str) -> bool | None:
         return None
     org, uuid = m.group(1), m.group(2).lower()
     url = API_URL.format(org=urllib.parse.quote(org, safe=""))
+    from ._posting import cooling_down
+    if cooling_down(url):
+        return None   # held off after a refusal: don't ask, count as alive
     req = urllib.request.Request(url, headers={"User-Agent": "job-store-poller/0.1"})
     try:
         with urllib.request.urlopen(req, timeout=TIMEOUT_SEC) as resp:

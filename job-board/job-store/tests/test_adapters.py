@@ -8,10 +8,12 @@ These tests mock the network layer (`_http_json`) so they make no real HTTP
 calls and need no credentials.
 """
 
+import io
 import os
 import sys
 import unittest
 import urllib.error
+import urllib.request
 from unittest import mock
 
 # Make the job-store package root importable when the test is run directly
@@ -96,6 +98,10 @@ class WorkdayPaginationTest(unittest.TestCase):
         self.assertEqual(len(jobs), workday.MAX_PAGES * workday.PAGE_SIZE)
         self.assertEqual(m.call_count, workday.MAX_PAGES)
 
+
+
+# setUp below replaces _http_page; these tests need the real one.
+_REAL_HTTP_PAGE = workday._http_page
 
 
 def _ld_page(description="Run the platform. " * 20, **extra):
@@ -275,6 +281,47 @@ class WorkdayFetchDescriptionTest(unittest.TestCase):
         with mock.patch.object(workday, "_http_json") as cxs:
             with self.assertRaisesRegex(RuntimeError, "earlier this run"):
                 workday.list_jobs({"host": "acme.wd1.myworkdayjobs.com", "site": "Other"})
+        cxs.assert_not_called()
+
+    def test_a_refused_listing_stops_the_host(self):
+        with mock.patch.object(workday, "_http_json", side_effect=_http_error(429)):
+            with self.assertRaises(urllib.error.HTTPError):
+                workday.list_jobs({"host": "acme.wd1.myworkdayjobs.com", "site": "External"})
+        with mock.patch.object(workday, "_http_json") as cxs:
+            with self.assertRaisesRegex(RuntimeError, "earlier this run"):
+                workday.list_jobs({"host": "acme.wd1.myworkdayjobs.com", "site": "Other"})
+        cxs.assert_not_called()
+
+    def test_page_redirects_are_followed_only_on_the_same_host_over_https(self):
+        handler = workday._SameHostRedirects()
+        req = urllib.request.Request("https://acme.wd1.myworkdayjobs.com/External/job/X")
+        for elsewhere in ("https://other.wd1.myworkdayjobs.com/External/job/X",
+                          "http://acme.wd1.myworkdayjobs.com/External/job/X"):
+            fp = io.BytesIO()
+            with self.assertRaises(workday._OffHostRedirect):
+                handler.redirect_request(req, fp, 302, "Found", {}, elsewhere)
+            self.assertTrue(fp.closed)
+        ok = handler.redirect_request(req, io.BytesIO(), 302, "Found", {},
+                                      "https://acme.wd1.myworkdayjobs.com/External")
+        self.assertEqual(ok.full_url, "https://acme.wd1.myworkdayjobs.com/External")
+
+    def test_off_host_redirect_or_missing_page_reads_as_no_page_data(self):
+        url = "https://acme.wd1.myworkdayjobs.com/External/job/X"
+        for raised in (workday._OffHostRedirect("https://elsewhere.example.com/"),
+                       _http_error(404), _http_error(410)):
+            with mock.patch.object(workday, "_open_page", side_effect=raised):
+                self.assertEqual(_REAL_HTTP_PAGE(url), ("", url))
+        with mock.patch.object(workday, "_open_page", side_effect=_http_error(429)):
+            with self.assertRaises(urllib.error.HTTPError):
+                _REAL_HTTP_PAGE(url)
+
+    def test_liveness_check_does_not_ask_a_held_off_host(self):
+        from adapters import _posting
+        _posting._cooldown_until["acme.wd1.myworkdayjobs.com"] = float("inf")
+        self.addCleanup(_posting._cooldown_until.clear)
+        with mock.patch.object(workday, "_http_json") as cxs:
+            self.assertIsNone(workday.posting_dead(
+                "https://acme.wd1.myworkdayjobs.com/External/job/Remote/Engineer_JR1"))
         cxs.assert_not_called()
 
     def test_rate_limit_is_not_retried_and_stops_the_host(self):

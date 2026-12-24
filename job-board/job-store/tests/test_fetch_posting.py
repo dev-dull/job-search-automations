@@ -5,6 +5,7 @@ bodies or raises HTTP errors. The shapes mirror the public APIs as checked
 against live postings when this was written.
 """
 
+import contextlib
 import io
 import json
 import sys
@@ -18,6 +19,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import adapters  # noqa: E402
 from adapters import _posting, workday  # noqa: E402
 from urls import compute_dedupe_key  # noqa: E402
+
+def _net(urlopen):
+    """Serve every request from `urlopen`: the plain urlopen and the Workday
+    page's own (same-host-redirect) opener."""
+    stack = contextlib.ExitStack()
+    stack.enter_context(mock.patch("urllib.request.urlopen", urlopen))
+    stack.enter_context(mock.patch.object(workday, "_open_page", urlopen))
+    return stack
+
 
 UUID = "1234abcd-1111-2222-3333-444455556666"
 
@@ -54,7 +64,7 @@ def _serve(body=None, status=None, error_body=b""):
 
 def _fetch(url, **serve):
     urlopen, seen = _serve(**serve)
-    with mock.patch("urllib.request.urlopen", urlopen), \
+    with _net(urlopen), \
             mock.patch.object(workday, "_space_out", lambda host: None), \
             mock.patch.object(_posting, "MIN_INTERVAL_SEC", 0):
         return adapters.fetch_posting(url, compute_dedupe_key(url)), seen
@@ -87,7 +97,7 @@ class PacingTest(unittest.TestCase):
                     ("https://acme.wd5.myworkdayjobs.com/External/job/Remote/SRE_R1",
                      "<html></html>")):
                 urlopen, _ = _serve(body=body)
-                with mock.patch("urllib.request.urlopen", urlopen):
+                with _net(urlopen):
                     try:
                         adapters.fetch_posting(url, compute_dedupe_key(url))
                     except ValueError:
@@ -268,7 +278,7 @@ class WorkdayTest(unittest.TestCase):
     def test_rate_limited_page_is_not_routed_around(self):
         for status, body in ((429, b"<html>slow down</html>"), (403, b"<html>blocked</html>")):
             urlopen, seen = _serve(status=status, error_body=body)
-            with mock.patch("urllib.request.urlopen", urlopen), \
+            with _net(urlopen), \
                     mock.patch.object(_posting, "MIN_INTERVAL_SEC", 0):
                 with self.assertRaises(urllib.error.HTTPError) as cm:
                     adapters.fetch_posting(self.URL, compute_dedupe_key(self.URL))

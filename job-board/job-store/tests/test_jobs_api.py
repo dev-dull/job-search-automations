@@ -543,7 +543,8 @@ class JobsApiTest(unittest.TestCase):
             requested.append(req.full_url)
             raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests",
                                          {"Retry-After": "120"}, io.BytesIO(b"<html>slow down</html>"))
-        with mock.patch("urllib.request.urlopen", urlopen):
+        with mock.patch("urllib.request.urlopen", urlopen), \
+                mock.patch("adapters.workday._open_page", urlopen):
             first = self.client.post("/jobs/score", json={"url": url, "strict": True})
             other = url.replace("R705", "R706")
             second = self.client.post("/jobs/score", json={"url": other, "strict": True})

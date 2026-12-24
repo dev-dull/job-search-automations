@@ -63,6 +63,14 @@ def pace(request_url: str, *, _sleep=time.sleep, _now=time.monotonic) -> None:
         _last_request[host] = _now()
 
 
+def cooling_down(url: str, *, _now=time.monotonic) -> bool:
+    """Whether this URL's host is in a refusal cooldown. For callers that
+    must not contact it but have no use for pace()'s spacing (liveness
+    checks treat an unasked posting as alive)."""
+    with _pace_lock:
+        return _cooldown_until.get(_host(url), float("-inf")) > _now()
+
+
 def _retry_after(err: urllib.error.HTTPError) -> int | None:
     """Seconds from a Retry-After header (delta or HTTP date), bounded, or None."""
     raw = (err.headers.get("Retry-After") if err.headers else None) or ""

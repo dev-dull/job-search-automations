@@ -1167,6 +1167,8 @@ def is_url_dead(url):
     import urllib.request
     if not url or url.startswith("manual-paste"):
         return False
+    if adapters.cooling_down(url):
+        return False  # the host refused us lately: don't ask, keep the posting
     # SPA ATSes serve HTTP 200 shells for removed (even nonexistent) postings,
     # so a status check on the public page can never find them dead (#65).
     # Ask the platform's JSON API instead; None (undeterminable) stays alive.

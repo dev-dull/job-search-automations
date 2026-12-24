@@ -93,16 +93,50 @@ def _http_json(url: str, *, method: str = "GET", body: dict | None = None) -> di
         return json.load(resp)
 
 
+class _OffHostRedirect(Exception):
+    pass
+
+
+class _SameHostRedirects(urllib.request.HTTPRedirectHandler):
+    """Follow a page's redirects only on its own host, over HTTPS. A hop
+    elsewhere is not followed at all: it could reach a host the job-store is
+    holding off, or leave the ATS a strict submission was admitted for."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        old, new = urllib.parse.urlsplit(req.full_url), urllib.parse.urlsplit(newurl)
+        if new.scheme != "https" or (new.hostname or "").lower() != (old.hostname or "").lower():
+            fp.close()
+            raise _OffHostRedirect(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_page_opener = urllib.request.build_opener(_SameHostRedirects)
+
+
+def _open_page(req, timeout):
+    return _page_opener.open(req, timeout=timeout)
+
+
 def _http_page(url: str) -> tuple[str, str]:
-    """(html, final URL) of a public posting page. Same honest User-Agent as
-    the CXS calls."""
+    """(html, final URL) of a public posting page, or ("", url) when it
+    redirects off its host (so the caller asks CXS instead). A 404/410 is
+    also ("", url): a missing page isn't proof the requisition is gone, and
+    CXS gives the authoritative answer. Same honest User-Agent as the CXS
+    calls."""
     req = urllib.request.Request(url, headers={
         "User-Agent": "job-store-poller/0.1",
         "Accept": "text/html",
     })
-    with urllib.request.urlopen(req, timeout=TIMEOUT_SEC) as resp:
-        body = resp.read(PAGE_MAX_BYTES).decode("utf-8", errors="replace")
-        return body, resp.geturl() or url
+    try:
+        with _open_page(req, timeout=TIMEOUT_SEC) as resp:
+            body = resp.read(PAGE_MAX_BYTES).decode("utf-8", errors="replace")
+            return body, resp.geturl() or url
+    except _OffHostRedirect:
+        return "", url
+    except urllib.error.HTTPError as e:
+        if e.code in (404, 410):
+            e.close()
+            return "", url
+        raise
 
 
 _DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
@@ -183,10 +217,13 @@ def posting_dead(public_url: str) -> bool | None:
     behavior confirmed against live tenants (June + July recon). Returns None
     when undeterminable (unparseable URL, network noise); callers treat None
     as alive."""
+    from ._posting import cooling_down
     try:
         host, site, ext = parse_public_url(public_url)
     except ValueError:
         return None
+    if cooling_down(_detail_url(host, site, ext)):
+        return None   # held off after a refusal: don't ask, count as alive
     try:
         detail = _http_json(_detail_url(host, site, ext), method="GET")
     except urllib.error.HTTPError as e:
@@ -348,12 +385,19 @@ def list_jobs(identifier: dict[str, Any]) -> list[dict[str, Any]]:
     # the first page (subsequent pages report total=0), so we must not
     # overwrite it or the loop terminates after offset=20.
     while pages < MAX_PAGES:
-        page = _http_json(list_url, method="POST", body={
-            "appliedFacets": {},
-            "limit": PAGE_SIZE,
-            "offset": offset,
-            "searchText": "",
-        })
+        try:
+            page = _http_json(list_url, method="POST", body={
+                "appliedFacets": {},
+                "limit": PAGE_SIZE,
+                "offset": offset,
+                "searchText": "",
+            })
+        except Exception as e:
+            if _classify(e) == "refused":
+                # Stop the host for the rest of the run, other targets on it
+                # included (#107).
+                _detail_failures[host] = DETAIL_MAX_CONSECUTIVE_FAILURES
+            raise
         items = page.get("jobPostings") or []
         if not items:
             break
